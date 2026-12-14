@@ -113,8 +113,13 @@ def poll (pt : PeerTransport) : IO (Option PeerFrame) := do
   return some { fromId, payload }
 
 /-- Send one framed peer message `[fromId:8 BE][len:4 BE][payload]` over the persistent
-pooled `TCP_NODELAY` connection to `(host, port)`, auto-reconnecting once on socket reset.
-Returns `true` if transmitted, `false` if rejected (e.g. exceeds `maxFrameBytes`) or peer unreachable. -/
+pooled `TCP_NODELAY` connection to `(host, port)`.
+Outbound TCP connect, TLS 1.3 / mTLS handshakes, and queued flushes are completely non-blocking
+and driven by `PeerTransport.poll` (woken via `pollFd` / Linux `wakeFd?`), avoiding reactor-thread
+stalls when a peer dies. Established sockets with empty queues transmit immediately via a
+zero-copy coalesced `sendmsg`/`SSL_write` fast path.
+Returns `true` if transmitted or accepted into the bounded outbound queue, `false` if rejected
+(oversized frame, queue full, invalid address, or peer currently in reconnect backoff). -/
 def sendPooled (pt : PeerTransport) (host : String) (port : UInt16)
     (fromId : UInt64) (payload : ByteArray) : IO Bool := do
   let ok ← pt.raw.sendPooled host port fromId payload

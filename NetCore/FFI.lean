@@ -37,6 +37,13 @@ def RawClient : Type := RawClientPointed.type
 
 instance : Nonempty RawClient := RawClientPointed.property
 
+private opaque RawHttpSessionPointed : NonemptyType
+
+/-- Opaque Lean external handle wrapping persistent keep-alive `NetHttpSession *` (`c/net_client.c`). -/
+def RawHttpSession : Type := RawHttpSessionPointed.type
+
+instance : Nonempty RawHttpSession := RawHttpSessionPointed.property
+
 /-! ## Server Transport FFI (`c/net_transport.c`) -/
 
 namespace RawServer
@@ -201,5 +208,24 @@ opaque http1Request (host : @& String) (port : UInt16) (unixPath : @& String)
     (body : @& ByteArray) (timeoutMs : UInt32) (maxRespBytes : UInt32) : IO ByteArray
 
 end RawClient
+
+namespace RawHttpSession
+
+@[extern "lean_net_http1_session_new"]
+opaque create (host : @& String) (port : UInt16) (unixPath : @& String)
+    (useTls : UInt8) (caFile : @& String) (certFile : @& String) (keyFile : @& String)
+    (serverName : @& String) (verifyPeer : UInt8) (minTls13 : UInt8)
+    (connectTimeoutMs : UInt32) (ioTimeoutMs : UInt32) (maxRespBytes : UInt32) :
+    IO RawHttpSession
+
+@[extern "lean_net_http1_session_request"]
+opaque request (sess : @& RawHttpSession) (method : @& String) (path : @& String)
+    (hdrNames : @& Array String) (hdrVals : @& Array String)
+    (body : @& ByteArray) (timeoutMs : UInt32) : IO ByteArray
+
+@[extern "lean_net_http1_session_close"]
+opaque close (sess : @& RawHttpSession) : IO Unit
+
+end RawHttpSession
 
 end NetCore.FFI

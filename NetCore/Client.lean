@@ -346,4 +346,64 @@ def postJson (cfg : ClientConfig) (path : String) (jsonBody : String)
 
 end HttpClient
 
+/-! ## Persistent Keep-Alive HTTP/1.1 + TLS 1.3 / mTLS Session (`HttpSession`) -/
+
+/-- Persistent keep-alive HTTP/1.1 client handle reusing TCP and TLS 1.3 / mTLS connections
+(and `SSL_CTX`) across sequential requests, with automatic single reconnect on stale keep-alive
+sockets and 60-second idle eviction. -/
+structure HttpSession where
+  raw : RawHttpSession
+  ioTimeoutMs : UInt32
+
+namespace HttpSession
+
+/-- Open a persistent keep-alive HTTP/1.1 session for `cfg`. Validates TLS credentials up front
+and establishes the underlying TCP/TLS socket lazily on first request (reusing it thereafter). -/
+def connect (cfg : ClientConfig) : IO HttpSession := do
+  let (useTls, ca, cert, key, sni, verify, tls13) := unpackTls cfg.tls
+  let raw ← RawHttpSession.create cfg.host cfg.port cfg.unixPath
+    useTls ca cert key sni verify tls13
+    cfg.connectTimeoutMs cfg.ioTimeoutMs cfg.maxMessageBytes
+  return { raw, ioTimeoutMs := cfg.ioTimeoutMs }
+
+/-- Close the persistent HTTP/1.1 session and release its socket and TLS context
+(idempotent / double-close safe). -/
+def close (s : HttpSession) : IO Unit :=
+  s.raw.close
+
+/-- Perform an HTTP/1.1 request over the persistent keep-alive session `s`.
+Reuses the open socket when the server supports `Connection: keep-alive` and transparently
+reconnects once if an idle keep-alive socket was closed by the peer before any response bytes arrived. -/
+def request (s : HttpSession) (method path : String)
+    (body : ByteArray := ByteArray.empty) (headers : List (String × String) := [])
+    (timeoutMs : UInt32 := 0) : IO HttpClientResponse := do
+  let (ks, vs) := splitHeaderPairs headers
+  let to := if timeoutMs == 0 then s.ioTimeoutMs else timeoutMs
+  let raw ← s.raw.request method path ks vs body to
+  match parseHttp1Response raw with
+  | .ok resp => return resp
+  | .error e => throw (IO.userError s!"HttpSession: {e}")
+
+/-- Convenience keep-alive HTTP/1.1 `GET`. -/
+def get (s : HttpSession) (path : String) (headers : List (String × String) := [])
+    (timeoutMs : UInt32 := 0) : IO HttpClientResponse :=
+  s.request "GET" path ByteArray.empty headers timeoutMs
+
+/-- Convenience keep-alive HTTP/1.1 `POST` with raw bytes. -/
+def post (s : HttpSession) (path : String) (body : ByteArray)
+    (contentType : String := "application/octet-stream")
+    (headers : List (String × String) := []) (timeoutMs : UInt32 := 0) : IO HttpClientResponse :=
+  s.request "POST" path body (("Content-Type", contentType) :: headers) timeoutMs
+
+/-- Convenience keep-alive HTTP/1.1 `POST` with JSON string payload. -/
+def postJson (s : HttpSession) (path : String) (jsonBody : String)
+    (headers : List (String × String) := []) (timeoutMs : UInt32 := 0) : IO HttpClientResponse :=
+  s.request "POST" path jsonBody.toUTF8 (("Content-Type", "application/json") :: headers) timeoutMs
+
+end HttpSession
+
+/-- Alias for `HttpSession.connect`. -/
+def HttpClient.connect (cfg : ClientConfig) : IO HttpSession :=
+  HttpSession.connect cfg
+
 end NetCore

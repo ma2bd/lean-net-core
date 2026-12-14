@@ -150,6 +150,13 @@ private def runTestServerLoop (srv : Server) (stopRef : IO.Ref Bool) : IO Unit :
         }
       else if method == "POST" && path == "/echo-chunked" then
         srv.sendHttp1 cid { status := 200, reason := "OK", contentType := "application/octet-stream", body := body }
+      else if (method == "GET" || method == "POST") && path == "/keepalive" then
+        let suffix := if body.isEmpty then "" else s!";body={(String.fromUTF8? body).getD ""}"
+        srv.sendHttp1 cid {
+          status := 200, reason := "OK", contentType := "text/plain; charset=utf-8",
+          body := s!"cid={cid};cn={cn}{suffix}".toUTF8,
+          keepAlive := true
+        }
       else
         srv.sendHttp1 cid (HttpResponse.json 404 "{\"error\":\"not found\"}")
     | .grpcMessage sid mpath token cn payload =>
@@ -510,6 +517,16 @@ private def pollPeerWithTimeout (pt : PeerTransport) (maxTries : Nat := 100) :
     IO.sleep 10
   return none
 
+/-- Drive non-blocking outbound progress on `sender` and inbound receive on `receiver` in lockstep. -/
+private def pollPeerPair (sender receiver : PeerTransport) (maxTries : Nat := 100) :
+    IO (Option PeerFrame) := do
+  for _ in [:maxTries] do
+    let _ ← sender.poll
+    if let some f ← receiver.poll then
+      return some f
+    IO.sleep 5
+  return none
+
 private def test5PeerTransport (pki : TestPki) : IO Unit := do
   IO.println "[Test 5] Persistent pooled PeerTransport (plaintext + mTLS, reconnect, oversized reject)..."
   -- 5a. Plaintext persistent pool + reconnect after peer restart + Linux eventfd check
@@ -532,11 +549,15 @@ private def test5PeerTransport (pki : TestPki) : IO Unit := do
       let p1 := mkPatternBytes 8192 0x11
       let sent1 ← peerA.sendPooled "127.0.0.1" portB 101 p1
       check sent1 "peerA -> peerB send 1 failed"
+      -- Drive sender non-blocking connect/flush if EINPROGRESS occurred
+      for _ in [:10] do
+        let _ ← peerA.poll
+        if (← testPollFdReadable wfd.toUInt32 10) != 0 then break
       let wakeReady ← testPollFdReadable wfd.toUInt32 1000
       check (wakeReady != 0) "Linux wakeFd did not fire when inbound peer frame arrived"
       let efdVal ← testDrainEventfd wfd.toUInt32
       check (efdVal ≥ 1) s!"expected eventfd counter >= 1, got {efdVal}"
-      let some f1 ← pollPeerWithTimeout peerB
+      let some f1 ← pollPeerPair peerA peerB
         | throw (IO.userError "peerB timed out waiting for frame 1")
       check (f1.fromId == 101 && f1.payload == p1) "peer frame 1 mismatch"
       -- Drain to none so rearm triggers once, then verify no busy-spin / spurious re-fire
@@ -552,21 +573,20 @@ private def test5PeerTransport (pki : TestPki) : IO Unit := do
       let p1 := mkPatternBytes 8192 0x11
       let sent1 ← peerA.sendPooled "127.0.0.1" portB 101 p1
       check sent1 "peerA -> peerB send 1 failed"
-      let some f1 ← pollPeerWithTimeout peerB
+      let some f1 ← pollPeerPair peerA peerB
         | throw (IO.userError "peerB timed out waiting for frame 1")
       check (f1.fromId == 101 && f1.payload == p1) "peer frame 1 mismatch"
 
-    -- Restart peerB on the EXACT same port and verify peerA auto-reconnects!
+    -- Restart peerB on the EXACT same port and verify peerA auto-reconnects non-blockingly!
     peerB.stop
     let peerB2 ← PeerTransport.start { host := "127.0.0.1", port := portB }
     try
-      -- Allow OS TCP FIN/RST propagation; send two frames so even if first hits half-open socket
-      -- and triggers immediate reconnect, delivery succeeds reliably.
       let p2 := "after-restart-payload".toUTF8
       let mut delivered := false
       for _ in [:5] do
+        let _ ← peerA.poll
         let _ ← peerA.sendPooled "127.0.0.1" portB 102 p2
-        if let some f2 ← pollPeerWithTimeout peerB2 20 then
+        if let some f2 ← pollPeerPair peerA peerB2 30 then
           check (f2.fromId == 102 && f2.payload == p2) "reconnected peer frame mismatch"
           delivered := true
           break
@@ -588,15 +608,15 @@ private def test5PeerTransport (pki : TestPki) : IO Unit := do
     check (!txOk) "peerSmall must reject outbound oversized frame"
     -- RX rejection when peerBig sends 2048B frame to peerSmall (cap 1024B)
     let _ ← peerBig.sendPooled "127.0.0.1" peerSmall.boundPort 202 oversized
-    IO.sleep 30
-    let rxOver ← pollPeerWithTimeout peerSmall 5
+    let rxOver ← pollPeerPair peerBig peerSmall 15
     check rxOver.isNone "peerSmall must reject inbound oversized frame"
     -- Verify peerSmall still accepts valid <= 1024B frames afterwards!
     let smallOk := "small-ok".toUTF8
     let mut okAfter := false
     for _ in [:5] do
+      let _ ← peerBig.poll
       let _ ← peerBig.sendPooled "127.0.0.1" peerSmall.boundPort 203 smallOk
-      if let some f ← pollPeerWithTimeout peerSmall 20 then
+      if let some f ← pollPeerPair peerBig peerSmall 30 then
         check (f.fromId == 203 && f.payload == smallOk) "valid frame after oversized mismatch"
         okAfter := true
         break
@@ -606,8 +626,7 @@ private def test5PeerTransport (pki : TestPki) : IO Unit := do
     peerSmall.stop
     peerBig.stop
 
-  -- 5c. mTLS PeerTransport (TLS 1.3 + clientCertAuth = true)
-  -- Run receiver `ptB.poll` concurrently in a task so TLS 1.3 handshake progresses on both sides!
+  -- 5c. Non-blocking mTLS PeerTransport (TLS 1.3 + clientCertAuth = true, single-threaded!)
   let peerTls : PeerTlsConfig := {
     certFile := pki.serverCert
     keyFile := pki.serverKey
@@ -625,22 +644,15 @@ private def test5PeerTransport (pki : TestPki) : IO Unit := do
   let ptRogue ← PeerTransport.start { host := "127.0.0.1", port := 0, tls := some rogueTls }
   try
     let bigTls := mkPatternBytes 24576 0x9E
-    let recvTask ← IO.asTask (pollPeerWithTimeout ptB 200) .dedicated
     let ok ← ptA.sendPooled "127.0.0.1" ptB.boundPort 301 bigTls
-    check ok "mTLS peer send failed"
-    let fOpt ← match ← IO.wait recvTask with
-      | .ok v => pure v
-      | .error e => throw e
-    let some f := fOpt
+    check ok "mTLS peer send enqueue failed"
+    let some f ← pollPeerPair ptA ptB 200
       | throw (IO.userError "mTLS peerB timed out waiting for frame")
     check (f.fromId == 301 && f.payload == bigTls) "mTLS peer frame mismatch"
 
     -- Untrusted rogue peer cert must NOT deliver a frame to ptB!
-    let rogueRecvTask ← IO.asTask (pollPeerWithTimeout ptB 30) .dedicated
     let _ ← ptRogue.sendPooled "127.0.0.1" ptB.boundPort 999 "rogue".toUTF8
-    let rogueOpt ← match ← IO.wait rogueRecvTask with
-      | .ok v => pure v
-      | .error e => throw e
+    let rogueOpt ← pollPeerPair ptRogue ptB 30
     check rogueOpt.isNone "untrusted rogue mTLS peer must be rejected"
   finally
     ptRogue.stop
@@ -783,15 +795,16 @@ private def test8TlsHostnameMismatch (pki : TestPki) : IO Unit := do
     }
   }
   try
-    let t1 ← IO.asTask (pollPeerWithTimeout ptWrong 30) .dedicated
-    let strictOk ← ptStrict.sendPooled "127.0.0.1" ptWrong.boundPort 401 "should-fail".toUTF8
-    let r1 ← match ← IO.wait t1 with | .ok v => pure v | .error e => throw e
-    check (!strictOk && r1.isNone) "PeerTransport with verifyPeerHost=true must reject mismatched peer IP SAN"
+    let _ ← ptStrict.sendPooled "127.0.0.1" ptWrong.boundPort 401 "should-fail".toUTF8
+    let r1 ← pollPeerPair ptStrict ptWrong 10
+    check r1.isNone "PeerTransport with verifyPeerHost=true must reject mismatched peer IP SAN"
+    -- Verify ptStrict entered failure backoff (150ms) after rejecting the mismatched cert!
+    let retryDuringBackoff ← ptStrict.sendPooled "127.0.0.1" ptWrong.boundPort 401 "should-backoff".toUTF8
+    check (!retryDuringBackoff) "ptStrict should be in failure backoff after TLS host mismatch"
 
-    let t2 ← IO.asTask (pollPeerWithTimeout ptWrong 150) .dedicated
     let relaxedOk ← ptRelaxed.sendPooled "127.0.0.1" ptWrong.boundPort 402 "shared-ca-ok".toUTF8
-    let r2 ← match ← IO.wait t2 with | .ok v => pure v | .error e => throw e
-    check relaxedOk "PeerTransport with verifyPeerHost=false should allow valid cluster CA cert"
+    check relaxedOk "PeerTransport with verifyPeerHost=false should accept frame"
+    let r2 ← pollPeerPair ptRelaxed ptWrong 150
     check (r2 == some { fromId := 402, payload := "shared-ca-ok".toUTF8 }) "relaxed peer frame mismatch"
   finally
     ptRelaxed.stop
@@ -991,12 +1004,120 @@ private def test10HttpHardeningH2HeadersAndIpv6 : IO Unit := do
   try
     let sent6 ← peer6A.sendPooled "::1" peer6B.boundPort 601 "ipv6-peer".toUTF8
     check sent6 "IPv6 PeerTransport send failed"
-    let some f6 ← pollPeerWithTimeout peer6B
+    let some f6 ← pollPeerPair peer6A peer6B
       | throw (IO.userError "IPv6 PeerTransport timed out")
     check (f6.fromId == 601 && f6.payload == "ipv6-peer".toUTF8) "IPv6 peer frame mismatch"
   finally
     peer6A.stop
     peer6B.stop
+  IO.println "  PASS"
+
+/-! ## Test 11: Non-Blocking Peer Dial Latency & Persistent HTTP/1.1 Keep-Alive `HttpSession` -/
+
+private def test11NonBlockingPeerAndHttpKeepAlive (pki : TestPki) : IO Unit := do
+  IO.println "[Test 11] Non-blocking outbound peer dial latency & HTTP/1.1 keep-alive HttpSession..."
+  -- 11a. Non-blocking TLS peer dial against a silent listener (accepts TCP, never speaks TLS)
+  -- MUST return immediately (< 25 ms) instead of blocking 250 ms in SSL_connect!
+  let silentPeer ← PeerTransport.start { host := "127.0.0.1", port := 0 } -- plaintext, never polled
+  let tlsPeer ← PeerTransport.start {
+    host := "127.0.0.1", port := 0,
+    tls := some { certFile := pki.serverCert, keyFile := pki.serverKey, caFile := pki.caCert }
+  }
+  try
+    let t0 ← IO.monoMsNow
+    let _ ← tlsPeer.sendPooled "127.0.0.1" silentPeer.boundPort 701 "nb-check".toUTF8
+    let _ ← tlsPeer.poll
+    let dt := (← IO.monoMsNow) - t0
+    check (dt < 50) s!"non-blocking TLS sendPooled blocked for {dt} ms (expected < 50 ms)"
+    IO.println s!"  non-blocking TLS dial+step returned in {dt} ms"
+  finally
+    tlsPeer.stop
+    silentPeer.stop
+
+  -- 11b. Plaintext persistent HTTP/1.1 keep-alive HttpSession: verify identical connId reuse,
+  -- clean handling of Connection: close, and transparent single reconnect after server restart!
+  let srv ← Server.startPortable { host := "127.0.0.1", port := 0 }
+  let port := srv.boundPort
+  let stopRef ← IO.mkRef false
+  let srvTask ← IO.asTask (runTestServerLoop srv stopRef) .dedicated
+  let sess ← HttpClient.connect { host := "127.0.0.1", port }
+  try
+    let r1 ← sess.get "/keepalive"
+    check (r1.status == 200) s!"keepalive req 1 failed: {r1.status}"
+    let cid1 := r1.bodyText
+    check (cid1.startsWith "cid=") s!"unexpected keepalive body: {cid1}"
+    for i in [:4] do
+      let ri ← sess.post "/keepalive" s!"msg-{i}".toUTF8 "text/plain"
+      check (ri.status == 200) s!"keepalive req {i + 2} failed: {ri.status}"
+      check (ri.bodyText == s!"{cid1};body=msg-{i}")
+        s!"expected reused conn {cid1}, got {ri.bodyText}"
+
+    -- Trigger server-initiated Connection: close via /health, then verify next /keepalive
+    -- cleanly opens a new connection and reuses THAT one.
+    let rClose ← sess.get "/health"
+    check (rClose.status == 200 && rClose.bodyText == "{\"status\":\"ok\"}") "health after keepalive failed"
+    let rNew1 ← sess.get "/keepalive"
+    let rNew2 ← sess.get "/keepalive"
+    check (rNew1.status == 200 && rNew2.status == 200) "post-close keepalive failed"
+    check (rNew1.bodyText != cid1) "expected new connection after server Connection: close"
+    check (rNew1.bodyText == rNew2.bodyText) s!"expected reuse of new conn: {rNew1.bodyText} vs {rNew2.bodyText}"
+
+    -- Restart server on the exact same port while sess holds an idle keep-alive socket!
+    stopRef.set true
+    let _ ← IO.wait srvTask
+    srv.stop
+
+    let srv2 ← Server.startPortable { host := "127.0.0.1", port := port }
+    let stop2 ← IO.mkRef false
+    let task2 ← IO.asTask (runTestServerLoop srv2 stop2) .dedicated
+    try
+      let rRecovered ← sess.get "/keepalive"
+      check (rRecovered.status == 200 && rRecovered.bodyText.startsWith "cid=")
+        s!"HttpSession failed to transparently reconnect after server restart: {rRecovered.status}"
+      let rRecovered2 ← sess.get "/keepalive"
+      check (rRecovered2.bodyText == rRecovered.bodyText) "reconnected HttpSession did not reuse socket"
+    finally
+      stop2.set true
+      let _ ← IO.wait task2
+      srv2.stop
+  finally
+    sess.close
+    sess.close -- verify double-close safety
+    stopRef.set true
+    let _ ← IO.wait srvTask
+    srv.stop
+
+  -- 11c. TLS 1.3 mTLS persistent HTTP/1.1 keep-alive HttpSession (verify same connId + CN reuse)
+  let srvTls : TlsServerConfig := {
+    certFile := pki.serverCert, keyFile := pki.serverKey,
+    caFile := pki.caCert, clientCertAuth := true, minTls13 := true
+  }
+  let tSrv ← Server.startPortable { host := "127.0.0.1", port := 0, tls := some srvTls }
+  let tPort := tSrv.boundPort
+  let tStop ← IO.mkRef false
+  let tTask ← IO.asTask (runTestServerLoop tSrv tStop) .dedicated
+  let tSess ← HttpSession.connect {
+    host := "127.0.0.1", port := tPort,
+    tls := some {
+      caFile := pki.caCert, certFile := pki.clientCert, keyFile := pki.clientKey,
+      serverName := "localhost", verifyPeer := true, minTls13 := true
+    }
+  }
+  try
+    let tr1 ← tSess.get "/keepalive"
+    check (tr1.status == 200) s!"TLS keepalive req 1 failed: {tr1.status}"
+    let tCid := tr1.bodyText
+    check ((tCid.splitOn ";cn=alice-client").length > 1) s!"TLS keepalive missing CN: {tCid}"
+    for i in [:4] do
+      let tri ← tSess.post "/keepalive" s!"tls-{i}".toUTF8 "text/plain"
+      check (tri.status == 200) s!"TLS keepalive req {i + 2} failed"
+      check (tri.bodyText == s!"{tCid};body=tls-{i}")
+        s!"TLS HttpSession did not reuse connection: expected {tCid}, got {tri.bodyText}"
+  finally
+    tSess.close
+    tStop.set true
+    let _ ← IO.wait tTask
+    tSrv.stop
   IO.println "  PASS"
 
 /-! ## Test 7: Pure Wire / gRPC Codec Sanity Checks -/
@@ -1044,6 +1165,7 @@ def main : IO Unit := do
     test8TlsHostnameMismatch pki
     test9TlsErrorQueueAndCloseNotify pki
     test10HttpHardeningH2HeadersAndIpv6
-    IO.println "=== ALL 10 TEST SUITES PASSED ==="
+    test11NonBlockingPeerAndHttpKeepAlive pki
+    IO.println "=== ALL 11 TEST SUITES PASSED ==="
   finally
     try IO.FS.removeDirAll pki.dir catch _ => pure ()

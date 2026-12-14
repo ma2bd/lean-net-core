@@ -54,8 +54,12 @@ extern NetCore.FFI.RawClient.streamHalfClose
 extern NetCore.FFI.RawClient.streamOpen
 extern NetCore.FFI.RawClient.streamRecv
 extern NetCore.FFI.RawClient.streamSend
+extern NetCore.FFI.RawHttpSession.close
+extern NetCore.FFI.RawHttpSession.create
+extern NetCore.FFI.RawHttpSession.request
 
 # --- Opaque External C Handle Types (`NetCore/FFI.lean`) ---
 opaque _private.NetCore.FFI.0.NetCore.FFI.RawClientPointed
+opaque _private.NetCore.FFI.0.NetCore.FFI.RawHttpSessionPointed
 opaque _private.NetCore.FFI.0.NetCore.FFI.RawPeerPointed
 opaque _private.NetCore.FFI.0.NetCore.FFI.RawServerPointed
