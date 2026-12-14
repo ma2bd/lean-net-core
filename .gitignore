@@ -1,5 +1,6 @@
 .lake/
-docbuild/
+/docbuild/.lake/
+/docbuild/lake-manifest.json
 *.o
 *.a
 /tmp/

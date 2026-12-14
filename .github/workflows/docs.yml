@@ -1,0 +1,75 @@
+name: Documentation
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-docs:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install native networking libraries (nghttp2, OpenSSL 3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libnghttp2-dev libssl-dev
+
+      - name: Install Lean and build NetCore + NetCoreSpec
+        uses: leanprover/lean-action@v1
+        with:
+          build-args: NetCore NetCoreSpec
+          test: false
+
+      - name: Cache doc-gen4 dependencies and build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            docbuild/.lake/packages
+            docbuild/.lake/build
+          key: docgen4-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'docbuild/lakefile.toml') }}
+          restore-keys: |
+            docgen4-${{ runner.os }}-
+
+      - name: Build doc-gen4 API documentation
+        working-directory: docbuild
+        run: |
+          set -euo pipefail
+          lake update lean-net-core
+          lake build NetCore:docs NetCoreSpec:docs
+          test -f .lake/build/doc/index.html
+
+      - name: Upload GitHub Pages artifact
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docbuild/.lake/build/doc
+
+  deploy-pages:
+    needs: build-docs
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

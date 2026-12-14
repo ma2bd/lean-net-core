@@ -47,6 +47,7 @@ private def cCompileFlags : Array String :=
 package «lean-net-core» where
   version := v!"0.1.0"
   description := "Audited, zero-libLean networking stack (HTTP/2 gRPC, HTTP/1.1, TLS 1.3/mTLS, sans-I/O, pooled peers) for Lean 4 daemons"
+  homepage := "https://ma2bd.github.io/lean-net-core/"
   keywords := #["networking", "grpc", "http2", "tls", "mtls", "nghttp2", "openssl", "sans-io", "daemon"]
   license := "MIT OR Apache-2.0"
   licenseFiles := #["LICENSE-MIT", "LICENSE-APACHE"]

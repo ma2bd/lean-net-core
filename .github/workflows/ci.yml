@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libnghttp2-dev libssl-dev openssl
+
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libnghttp2 openssl@3
+
+      - name: Build NetCore, NetCoreSpec, and netcore_test (zero warnings)
+        uses: leanprover/lean-action@v1
+        with:
+          build-args: NetCore NetCoreSpec netcore_test
+          test: false
+
+      - name: Run integration & protocol test suite
+        run: lake test
+
+      - name: Run ASAN & UBSAN on C FFI shims (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          LEAN_PREFIX="$(lean --print-prefix)"
+          ASAN_SO="$(cc -print-file-name=libasan.so)"
+          UBSAN_SO="$(cc -print-file-name=libubsan.so)"
+          ASAN_FLAGS="-std=gnu11 -fPIC -O1 -g -U_FORTIFY_SOURCE -fno-omit-frame-pointer -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all"
+          mkdir -p /tmp/netcore_asan
+          for src in net_transport net_peer net_client; do
+            cc $ASAN_FLAGS -I "$LEAN_PREFIX/include" -c "c/${src}.c" -o "/tmp/netcore_asan/${src}.o"
+          done
+          cp .lake/build/lib/libnetcore_ffi.a /tmp/netcore_asan/libnetcore_ffi.a.orig
+          ar rcs .lake/build/lib/libnetcore_ffi.a /tmp/netcore_asan/net_transport.o /tmp/netcore_asan/net_peer.o /tmp/netcore_asan/net_client.o
+          "$LEAN_PREFIX/bin/clang" -o /tmp/netcore_asan/netcore_test_asan @.lake/build/bin/netcore_test.rsp "$ASAN_SO" "$UBSAN_SO" -Wl,--no-as-needed
+          mv /tmp/netcore_asan/libnetcore_ffi.a.orig .lake/build/lib/libnetcore_ffi.a
+          LD_PRELOAD="$ASAN_SO" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/netcore_asan/netcore_test_asan
+
+      - name: Run 3-gate proof-axiom, TCB allowlist, and boundary purity audit
+        run: lake env lean Audit.lean
+
+      - name: Replay compiled oleans through independent kernel checker (leanchecker)
+        run: |
+          set -euo pipefail
+          lake env leanchecker --fresh NetCore
+          lake env leanchecker --fresh NetCoreSpec
+
+      - name: Verify zero-libLean minimal binary footprint
+        run: |
+          set -euo pipefail
+          ls -lh .lake/build/bin/netcore_test .lake/build/lib/libnetcore_ffi.a
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            otool -L .lake/build/bin/netcore_test
+          else
+            ldd .lake/build/bin/netcore_test
+          fi
+          if nm .lake/build/bin/netcore_test | grep -E "initialize_(Lean|Mathlib)|libLean"; then
+            echo "ERROR: unexpected Lean/Mathlib symbols found in test binary"
+            exit 1
+          fi

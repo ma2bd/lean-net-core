@@ -38,7 +38,16 @@ lake env lean Audit.lean
 
 # Run full integration test suite (h2c, HTTP/1.1, TLS 1.3/mTLS, unix://, sans-I/O, peers, SIGTERM)
 lake exe netcore_test
+
+# Build doc-gen4 API documentation locally
+(cd docbuild && lake update lean-net-core && lake build NetCore:docs NetCoreSpec:docs)
 ```
+
+## API Documentation
+
+API documentation for both `NetCore` and `NetCoreSpec` is automatically built with `doc-gen4` and deployed to GitHub Pages on pushes to `main` via [.github/workflows/docs.yml](.github/workflows/docs.yml):
+
+- https://ma2bd.github.io/lean-net-core/
 
 ## License
 
