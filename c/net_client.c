@@ -1,7 +1,3 @@
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-
 #include <lean/lean.h>
 
 #include <arpa/inet.h>
@@ -471,11 +467,18 @@ static int cli_on_header_cb(nghttp2_session *session, const nghttp2_frame *frame
     CliStream *s = cli_find_stream(cli, frame->hd.stream_id);
     if (!s) return 0;
     if (namelen == 11 && strncasecmp((const char *)name, "grpc-status", 11) == 0) {
-        char *tmp = cxstrdup_n((const char *)value, valuelen);
-        if (tmp) {
-            s->grpc_status = (uint32_t)strtoul(tmp, NULL, 10);
+        uint32_t code = 0;
+        int ok = (valuelen > 0);
+        for (size_t i = 0; i < valuelen; i++) {
+            unsigned char ch = value[i];
+            if (ch < '0' || ch > '9') { ok = 0; break; }
+            uint32_t d = (uint32_t)(ch - '0');
+            if (code > (UINT32_MAX - d) / 10u) { ok = 0; break; }
+            code = code * 10u + d;
+        }
+        if (ok) {
+            s->grpc_status = code;
             s->has_grpc_status = 1;
-            free(tmp);
         }
     } else if (namelen == 12 && strncasecmp((const char *)name, "grpc-message", 12) == 0) {
         free(s->grpc_message);

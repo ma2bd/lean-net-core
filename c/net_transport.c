@@ -1,7 +1,3 @@
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-
 #include <lean/lean.h>
 
 #include <arpa/inet.h>
@@ -203,6 +199,43 @@ static char *xstrdup_n(const char *s, size_t n) {
 
 static char *xstrdup(const char *s) {
     return xstrdup_n(s ? s : "", s ? strlen(s) : 0);
+}
+
+/* Overflow-safe decimal parser (avoids glibc 2.38+ __isoc23_strtoull redirects). */
+static int parse_u64_dec(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0) return -1;
+    uint64_t acc = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return -1;
+        uint64_t d = (uint64_t)(c - '0');
+        if (acc > (UINT64_MAX - d) / 10u) return -1;
+        acc = acc * 10u + d;
+    }
+    *out = acc;
+    return 0;
+}
+
+/* Overflow-safe hex parser for HTTP/1.1 chunk sizes (stops at ';', ' ', '\t'). */
+static int parse_u64_hex_chunk(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0) return -1;
+    uint64_t acc = 0;
+    size_t digits = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        uint64_t d = 0;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else if (c == ';' || c == ' ' || c == '\t') break;
+        else return -1;
+        if (acc > (UINT64_MAX - d) / 16u) return -1;
+        acc = acc * 16u + d;
+        digits++;
+    }
+    if (digits == 0) return -1;
+    *out = acc;
+    return 0;
 }
 
 /* ---- Event Queue & Protocol Structures ---- */
@@ -855,30 +888,14 @@ static int try_parse_http1(NetConn *c) {
             while (vlen > 0 && (*v == ' ' || *v == '\t')) { v++; vlen--; }
             while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) { vlen--; }
             if (nlen == 14 && strncasecmp(cur, "content-length", 14) == 0) {
-                if (vlen == 0) {
+                uint64_t cl = 0;
+                if (parse_u64_dec(v, vlen, &cl) != 0) {
+                    bad_headers = 1;
+                } else if (has_content_len && content_len != (size_t)cl) {
                     bad_headers = 1;
                 } else {
-                    char *tmp = xstrdup_n(v, vlen);
-                    if (!tmp) {
-                        bad_headers = 1;
-                    } else {
-                        char *ep = NULL;
-                        errno = 0;
-                        unsigned long long cl = strtoull(tmp, &ep, 10);
-                        int all_digits = 1;
-                        for (size_t k = 0; k < vlen; k++) {
-                            if (!isdigit((unsigned char)tmp[k])) { all_digits = 0; break; }
-                        }
-                        if (!all_digits || ep == tmp || *ep != '\0' || errno == ERANGE) {
-                            bad_headers = 1;
-                        } else if (has_content_len && content_len != (size_t)cl) {
-                            bad_headers = 1;
-                        } else {
-                            content_len = (size_t)cl;
-                            has_content_len = 1;
-                        }
-                        free(tmp);
-                    }
+                    content_len = (size_t)cl;
+                    has_content_len = 1;
                 }
             } else if (nlen == 17 && strncasecmp(cur, "transfer-encoding", 17) == 0) {
                 char *tmp = xstrdup_n(v, vlen);
@@ -920,15 +937,8 @@ static int try_parse_http1(NetConn *c) {
             }
             if (!eol) { buf_free(&decoded); free(method); free(raw_path); free(token); return 0; }
             size_t sz_len = (size_t)(eol - (p + pos));
-            char *sz_str = xstrdup_n((const char *)(p + pos), sz_len);
-            if (!sz_str) { buf_free(&decoded); free(method); free(raw_path); free(token); c->closing = 1; return 0; }
-            char *endptr = NULL;
-            errno = 0;
-            unsigned long long parsed_sz = strtoull(sz_str, &endptr, 16);
-            int bad_sz = (endptr == sz_str || errno == ERANGE ||
-                          (*endptr != '\0' && *endptr != ';' && *endptr != ' ' && *endptr != '\t'));
-            free(sz_str);
-            if (bad_sz) {
+            uint64_t parsed_sz = 0;
+            if (parse_u64_hex_chunk((const char *)(p + pos), sz_len, &parsed_sz) != 0) {
                 buf_free(&decoded); free(method); free(raw_path); free(token);
                 send_http1_error_close(c,
                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
