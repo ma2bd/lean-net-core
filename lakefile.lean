@@ -42,7 +42,7 @@ private def detectIncludeFlags : IO (Array String) := do
 
 private def cCompileFlags : Array String :=
   let base := #["-std=gnu11", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror"]
-  if System.Platform.isOSX then base else base ++ #["-pthread"]
+  if System.Platform.isOSX then base else base ++ #["-pthread", "-U_FORTIFY_SOURCE"]
 
 package «lean-net-core» where
   version := v!"0.1.0"
