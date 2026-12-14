@@ -4,8 +4,10 @@ open System Lake DSL
 private def detectLibFlags : Array String :=
   if System.Platform.isOSX then
     let prefixDir :=
-      if System.Platform.target.startsWith "aarch64" then "/opt/homebrew/opt"
-      else "/usr/local/opt"
+      if System.Platform.target.startsWith "arm64" || System.Platform.target.startsWith "aarch64" then
+        "/opt/homebrew/opt"
+      else
+        "/usr/local/opt"
     #[s!"-L{prefixDir}/libnghttp2/lib",
       s!"-L{prefixDir}/openssl@3/lib",
       "-lnghttp2", "-lssl", "-lcrypto", "-Wl,-dead_strip"]
@@ -99,4 +101,3 @@ lean_lib «NetCoreSpec» where
 lean_exe netcore_test where
   srcDir := "Tests"
   root := `Main
-  moreLinkArgs := detectLibFlags

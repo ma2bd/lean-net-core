@@ -1,0 +1,63 @@
+# Checked-in Runtime Trusted Computing Base (TCB) Allowlist for lean-net-core.
+#
+# Verified by `lake env lean Audit.lean` against every non-Init/Std declaration
+# in runtime `NetCore.*`.
+#
+# Any PR adding a new `@[extern]`, `@[implemented_by]`, `opaque`, `partial`, `unsafe`,
+# or custom `axiom` MUST visibly update this file (`unsafe` and custom `axiom` are
+# unconditionally rejected by `Audit.lean`).
+
+# --- Server Transport C FFI (`c/net_transport.c` via `NetCore/FFI.lean`) ---
+extern NetCore.FFI.RawServer.boundPort
+extern NetCore.FFI.RawServer.connClose
+extern NetCore.FFI.RawServer.connFeed
+extern NetCore.FFI.RawServer.connOpen
+extern NetCore.FFI.RawServer.connShouldClose
+extern NetCore.FFI.RawServer.connTakeOut
+extern NetCore.FFI.RawServer.evCn
+extern NetCore.FFI.RawServer.evId
+extern NetCore.FFI.RawServer.evMethod
+extern NetCore.FFI.RawServer.evPath
+extern NetCore.FFI.RawServer.evPayload
+extern NetCore.FFI.RawServer.evToken
+extern NetCore.FFI.RawServer.grpcClose
+extern NetCore.FFI.RawServer.grpcSendMsg
+extern NetCore.FFI.RawServer.poll
+extern NetCore.FFI.RawServer.popEvent
+extern NetCore.FFI.RawServer.resetShutdownFlag
+extern NetCore.FFI.RawServer.sendHttp1
+extern NetCore.FFI.RawServer.sendSelfSigterm
+extern NetCore.FFI.RawServer.start
+extern NetCore.FFI.RawServer.startSansIo
+extern NetCore.FFI.RawServer.stop
+extern NetCore.FFI.RawServer.unwatchFd
+extern NetCore.FFI.RawServer.watchFd
+
+# --- Persistent Pooled Peer Transport C FFI (`c/net_peer.c` via `NetCore/FFI.lean`) ---
+extern NetCore.FFI.RawPeer.boundPort
+extern NetCore.FFI.RawPeer.lastFrom
+extern NetCore.FFI.RawPeer.lastPayload
+extern NetCore.FFI.RawPeer.poll
+extern NetCore.FFI.RawPeer.pollFdBits
+extern NetCore.FFI.RawPeer.sendPooled
+extern NetCore.FFI.RawPeer.start
+extern NetCore.FFI.RawPeer.stop
+extern NetCore.FFI.RawPeer.wakeFdBits
+
+# --- Native HTTP/2 gRPC + HTTP/1.1 Client C FFI (`c/net_client.c` via `NetCore/FFI.lean`) ---
+extern NetCore.FFI.RawClient.close
+extern NetCore.FFI.RawClient.connect
+extern NetCore.FFI.RawClient.evGrpcMessage
+extern NetCore.FFI.RawClient.evGrpcStatus
+extern NetCore.FFI.RawClient.evPayload
+extern NetCore.FFI.RawClient.http1Request
+extern NetCore.FFI.RawClient.streamCancel
+extern NetCore.FFI.RawClient.streamHalfClose
+extern NetCore.FFI.RawClient.streamOpen
+extern NetCore.FFI.RawClient.streamRecv
+extern NetCore.FFI.RawClient.streamSend
+
+# --- Opaque External C Handle Types (`NetCore/FFI.lean`) ---
+opaque _private.NetCore.FFI.0.NetCore.FFI.RawClientPointed
+opaque _private.NetCore.FFI.0.NetCore.FFI.RawPeerPointed
+opaque _private.NetCore.FFI.0.NetCore.FFI.RawServerPointed
