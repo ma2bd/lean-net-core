@@ -24,21 +24,27 @@ namespace NetCore
 
 open NetCore.Wire NetCore.FFI
 
-/-- Mutual TLS / TLS 1.3 configuration for `PeerTransport`. -/
+/-- Mutual TLS / TLS 1.3 configuration for `PeerTransport`.
+**Fail-closed requirement:** `caFile` MUST be non-empty when peer TLS is enabled so outbound
+certificate verification (`SSL_VERIFY_PEER`) is never silently skipped. -/
 structure PeerTlsConfig where
   /-- Node certificate chain PEM file (used for both server accept and outbound client dial). -/
   certFile : String
   /-- Node private key PEM file. -/
   keyFile : String
-  /-- Trusted CA certificate PEM file (required when `clientCertAuth = true`). -/
+  /-- Trusted CA certificate PEM file (required when peer TLS is enabled; fails closed if empty). -/
   caFile : String := ""
   /-- Require and verify peer client certificates on inbound connections (mTLS). -/
   clientCertAuth : Bool := true
+  /-- Verify peer certificate hostname / IP SAN on outbound connections (`SSL_set1_host` /
+  `X509_VERIFY_PARAM_set1_ip_asc`, default `true`). Set `false` only when a private cluster CA
+  issues shared node certificates without per-host SANs. -/
+  verifyPeerHost : Bool := true
   deriving DecidableEq, Repr
 
 /-- Configuration for `PeerTransport.start`. -/
 structure PeerConfig where
-  /-- Bind host (`"0.0.0.0"`, `"127.0.0.1"`, etc.). -/
+  /-- Bind host (`"0.0.0.0"`, `"127.0.0.1"`, `"::1"`, `"::"`, etc.). -/
   host : String := "127.0.0.1"
   /-- TCP bind port (`0` picks an OS-assigned ephemeral port, exposed in `boundPort`). -/
   port : UInt16 := 0
@@ -63,10 +69,12 @@ namespace PeerTransport
 
 /-- Start a persistent pooled peer transport listener on `cfg`. -/
 def start (cfg : PeerConfig := {}) : IO PeerTransport := do
-  let (cert, key, ca, auth) := match cfg.tls with
-    | some t => (t.certFile, t.keyFile, t.caFile, if t.clientCertAuth then (1 : UInt8) else 0)
-    | none => ("", "", "", 0)
-  let raw ← RawPeer.start cfg.host cfg.port cert key ca auth
+  let (cert, key, ca, auth, verifyHost) := match cfg.tls with
+    | some t => (t.certFile, t.keyFile, t.caFile,
+                 if t.clientCertAuth then (1 : UInt8) else 0,
+                 if t.verifyPeerHost then (1 : UInt8) else 0)
+    | none => ("", "", "", 0, 1)
+  let raw ← RawPeer.start cfg.host cfg.port cert key ca auth verifyHost
     cfg.maxFrameBytes (if cfg.useEventFdWakeup then 1 else 0)
   let boundPort ← raw.boundPort
   return { raw, boundPort }

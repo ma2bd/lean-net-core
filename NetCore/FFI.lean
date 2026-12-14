@@ -115,12 +115,6 @@ opaque connShouldClose (srv : @& RawServer) (connId : UInt64) : IO UInt8
 @[extern "lean_net_transport_conn_close"]
 opaque connClose (srv : @& RawServer) (connId : UInt64) : IO Unit
 
-@[extern "lean_net_send_self_sigterm"]
-opaque sendSelfSigterm : IO Unit
-
-@[extern "lean_net_reset_shutdown_flag"]
-opaque resetShutdownFlag : IO Unit
-
 end RawServer
 
 /-! ## Persistent Pooled Peer Transport FFI (`c/net_peer.c`) -/
@@ -130,7 +124,7 @@ namespace RawPeer
 @[extern "lean_net_peer_start"]
 opaque start (host : @& String) (port : UInt16)
     (certFile : @& String) (keyFile : @& String) (caFile : @& String)
-    (clientCertAuth : UInt8) (maxFrameBytes : UInt32)
+    (clientCertAuth : UInt8) (verifyPeerHost : UInt8) (maxFrameBytes : UInt32)
     (useEventFdWakeup : UInt8) : IO RawPeer
 
 @[extern "lean_net_peer_stop"]

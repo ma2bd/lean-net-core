@@ -24,6 +24,7 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #if defined(__linux__)
 #define CLI_SEND_FLAGS MSG_NOSIGNAL
@@ -36,8 +37,12 @@
  * OpenSSL 3 TLS 1.3 / mTLS client for lean-net-core.
  *
  * - Non-blocking socket + poll(2) deadlines + OpenSSL memory BIOs + nghttp2
- *   client session (`h2c` prior-knowledge OR TLS ALPN `h2`, TCP or `unix://`).
- * - External Lean handle (`g_net_client_class`) with closed guard & finalizer.
+ *   client session (`h2c` prior-knowledge OR TLS ALPN `h2`, IPv4/IPv6/`unix://`).
+ * - Strict TLS hostname / IP verification (`SSL_set1_host` / `X509_VERIFY_PARAM_set1_ip_asc`)
+ *   and strict ALPN `"h2"` verification for TLS gRPC.
+ * - Hardened HTTP/1.1 client rejecting CRLF/NUL header injection, framing complete
+ *   `Content-Length` / `chunked` responses without hanging on keep-alive servers,
+ *   and failing cleanly on I/O errors.
  */
 
 #define DEFAULT_MAX_MSG_BYTES (16u * 1024u * 1024u)
@@ -64,6 +69,70 @@ static int cli_set_nb_cloexec(int fd) {
     if (fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
     int fdfl = fcntl(fd, F_GETFD, 0);
     if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    return 0;
+}
+
+static void cli_strip_brackets(const char *host, char *out, size_t out_sz) {
+    size_t len = host ? strlen(host) : 0;
+    if (len >= 2 && host[0] == '[' && host[len - 1] == ']') {
+        host++;
+        len -= 2;
+    }
+    if (len >= out_sz) len = out_sz - 1;
+    if (len > 0) memcpy(out, host, len);
+    out[len] = '\0';
+}
+
+static int cli_parse_u64_dec(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0) return -1;
+    uint64_t acc = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return -1;
+        uint64_t d = (uint64_t)(c - '0');
+        if (acc > (UINT64_MAX - d) / 10u) return -1;
+        acc = acc * 10u + d;
+    }
+    *out = acc;
+    return 0;
+}
+
+static int cli_parse_u64_hex_chunk(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0) return -1;
+    uint64_t acc = 0;
+    size_t digits = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        uint64_t d = 0;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else if (c == ';' || c == ' ' || c == '\t') break;
+        else return -1;
+        if (acc > (UINT64_MAX - d) / 16u) return -1;
+        acc = acc * 16u + d;
+        digits++;
+    }
+    if (digits == 0) return -1;
+    *out = acc;
+    return 0;
+}
+
+/* Validate Lean String has no embedded NUL, CR, LF (and optional disallow spaces/colon). */
+static int cli_validate_http_str(b_lean_obj_arg str_obj, int allow_empty,
+                                 int allow_space, int allow_colon) {
+    const char *s = lean_string_cstr(str_obj);
+    size_t byte_len = lean_string_size(str_obj);
+    /* lean_string_size includes trailing NUL terminator */
+    if (byte_len == 0) return -1;
+    size_t len = byte_len - 1;
+    if (!allow_empty && len == 0) return -1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '\0' || ch == '\r' || ch == '\n') return -1;
+        if (!allow_space && (ch == ' ' || ch == '\t')) return -1;
+        if (!allow_colon && ch == ':') return -1;
+    }
     return 0;
 }
 
@@ -164,9 +233,11 @@ static int cli_connect_socket(const char *host, uint16_t port, const char *unix_
         return fd;
     }
 
+    char norm_host[256];
+    cli_strip_brackets(host, norm_host, sizeof(norm_host));
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
-    const char *dial_host = (host && strcmp(host, "localhost") == 0) ? "127.0.0.1" : host;
+    const char *dial_host = (strcmp(norm_host, "localhost") == 0) ? "127.0.0.1" : norm_host;
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -238,6 +309,34 @@ static SSL_CTX *cli_create_ssl_ctx(const char *ca_file, const char *cert_file,
         }
     }
     return ctx;
+}
+
+static int cli_configure_tls_host_verify(SSL *ssl, const char *target_host, int verify_peer) {
+    char norm[256];
+    cli_strip_brackets(target_host, norm, sizeof(norm));
+    if (norm[0] == '\0') return verify_peer ? -1 : 0;
+
+    struct in_addr v4;
+    struct in6_addr v6;
+    int is_ip = (inet_pton(AF_INET, norm, &v4) == 1 || inet_pton(AF_INET6, norm, &v6) == 1);
+    if (is_ip) {
+        /* RFC 6066 §3 forbids IP literals in SNI; verify against IP SAN when verify_peer != 0. */
+        if (verify_peer) {
+            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), norm) != 1) {
+                return -1;
+            }
+        }
+    } else {
+        if (SSL_set_tlsext_host_name(ssl, norm) != 1) {
+            return -1;
+        }
+        if (verify_peer) {
+            if (SSL_set1_host(ssl, norm) != 1) {
+                return -1;
+            }
+        }
+    }
+    return 0;
 }
 
 /* ---- gRPC HTTP/2 Client ---- */
@@ -348,6 +447,7 @@ static void cli_queue_plain_out(NetClient *cli, const uint8_t *data, size_t len)
         while (off < len) {
             size_t chunk = len - off;
             if (chunk > (size_t)INT32_MAX) chunk = (size_t)INT32_MAX;
+            ERR_clear_error();
             int n = SSL_write(cli->ssl, data + off, (int)chunk);
             if (n > 0) {
                 off += (size_t)n;
@@ -360,6 +460,7 @@ static void cli_queue_plain_out(NetClient *cli, const uint8_t *data, size_t len)
                     retries++;
                     continue;
                 }
+                ERR_clear_error();
                 cli->broken = 1;
                 break;
             }
@@ -430,6 +531,7 @@ static int cli_feed_wire_in(NetClient *cli, const uint8_t *buf, size_t n) {
         }
         uint8_t plain[16384];
         for (;;) {
+            ERR_clear_error();
             int rn = SSL_read(cli->ssl, plain, (int)sizeof(plain));
             if (rn > 0) {
                 nghttp2_ssize rv = nghttp2_session_mem_recv2(cli->h2, plain, (size_t)rn);
@@ -438,6 +540,7 @@ static int cli_feed_wire_in(NetClient *cli, const uint8_t *buf, size_t n) {
                 int err = SSL_get_error(cli->ssl, rn);
                 cli_drain_wbio(cli);
                 if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                    ERR_clear_error();
                     cli->broken = 1;
                     return -1;
                 }
@@ -498,7 +601,7 @@ static int cli_on_data_chunk_cb(nghttp2_session *session, uint8_t flags,
     if (cbuf_append(&s->in_buf, data, len, (size_t)cli->max_msg_bytes + 64u) != 0) {
         s->closed = 1;
         s->has_grpc_status = 1;
-        s->grpc_status = 8; /* RESOURCE_EXHAUSTED */
+        s->grpc_status = 8;
         free(s->grpc_message);
         s->grpc_message = cxstrdup("response message exceeds limit");
         return 0;
@@ -631,6 +734,7 @@ static int cli_tls_handshake(int fd, SSL *ssl, BIO *rbio, BIO *wbio,
                              CliBuf *wire_out, uint64_t deadline) {
     uint8_t tmp[16384];
     for (;;) {
+        ERR_clear_error();
         int rv = SSL_connect(ssl);
         for (;;) {
             int n = BIO_read(wbio, tmp, (int)sizeof(tmp));
@@ -647,7 +751,10 @@ static int cli_tls_handshake(int fd, SSL *ssl, BIO *rbio, BIO *wbio,
         }
         if (rv == 1) return 0;
         int err = SSL_get_error(ssl, rv);
-        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return -1;
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+            ERR_clear_error();
+            return -1;
+        }
 
         uint64_t now = cli_now_ms();
         if (now >= deadline) return -1;
@@ -669,6 +776,22 @@ static int cli_tls_handshake(int fd, SSL *ssl, BIO *rbio, BIO *wbio,
             }
             if (BIO_write(rbio, tmp, (int)rn) <= 0) return -1;
         }
+    }
+}
+
+static void format_host_port_header(const char *host, uint16_t port, const char *unix_path,
+                                    char *out, size_t out_sz) {
+    if (unix_path && unix_path[0] != '\0') {
+        snprintf(out, out_sz, "localhost");
+        return;
+    }
+    char norm[256];
+    cli_strip_brackets(host, norm, sizeof(norm));
+    const char *h = norm[0] ? norm : "localhost";
+    if (strchr(h, ':') != NULL) {
+        snprintf(out, out_sz, "[%s]:%u", h, (unsigned)port);
+    } else {
+        snprintf(out, out_sz, "%s:%u", h, (unsigned)port);
     }
 }
 
@@ -720,11 +843,7 @@ LEAN_EXPORT lean_obj_res lean_net_client_connect(b_lean_obj_arg host_obj,
     cbuf_init(&cli->wire_out);
 
     char auth_buf[300];
-    if (unix_path[0] != '\0') {
-        snprintf(auth_buf, sizeof(auth_buf), "localhost");
-    } else {
-        snprintf(auth_buf, sizeof(auth_buf), "%s:%u", host[0] ? host : "localhost", (unsigned)port);
-    }
+    format_host_port_header(host, port, unix_path, auth_buf, sizeof(auth_buf));
     cli->authority = cxstrdup(auth_buf);
 
     uint64_t deadline = cli_now_ms() + cto;
@@ -753,12 +872,27 @@ LEAN_EXPORT lean_obj_res lean_net_client_connect(b_lean_obj_arg host_obj,
             return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("client BIO alloc failed")));
         }
         SSL_set_bio(cli->ssl, cli->rbio, cli->wbio);
-        const char *sni_host = (sni && sni[0] != '\0') ? sni : (host[0] ? host : "localhost");
-        SSL_set_tlsext_host_name(cli->ssl, sni_host);
+        const char *target = (sni && sni[0] != '\0') ? sni : (host[0] ? host : "localhost");
+        if (cli_configure_tls_host_verify(cli->ssl, target, verify_peer ? 1 : 0) != 0) {
+            client_teardown(cli);
+            free(cli);
+            return lean_io_result_mk_error(
+                lean_mk_io_user_error(lean_mk_string("failed to configure client TLS host verification")));
+        }
         if (cli_tls_handshake(cli->fd, cli->ssl, cli->rbio, cli->wbio, &cli->wire_out, deadline) != 0) {
             client_teardown(cli);
             free(cli);
             return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("client TLS handshake failed")));
+        }
+        /* Fail closed for TLS gRPC if server did not negotiate ALPN "h2". */
+        const unsigned char *alpn = NULL;
+        unsigned int alpn_len = 0;
+        SSL_get0_alpn_selected(cli->ssl, &alpn, &alpn_len);
+        if (!alpn || alpn_len != 2 || memcmp(alpn, "h2", 2) != 0) {
+            client_teardown(cli);
+            free(cli);
+            return lean_io_result_mk_error(
+                lean_mk_io_user_error(lean_mk_string("server did not negotiate ALPN h2 for TLS gRPC")));
         }
     }
 
@@ -956,7 +1090,6 @@ LEAN_EXPORT lean_obj_res lean_net_client_stream_recv(b_lean_obj_arg cli_obj,
             cli->ev_grpc_status = s->has_grpc_status ? s->grpc_status : 14u;
             cli->ev_grpc_message = cxstrdup(s->grpc_message ? s->grpc_message :
                                             (cli->broken ? "connection closed" : ""));
-            /* Remove finished stream from client list */
             CliStream **pp = &cli->streams;
             while (*pp) {
                 if (*pp == s) { *pp = s->next; cli_free_stream(s); break; }
@@ -970,7 +1103,7 @@ LEAN_EXPORT lean_obj_res lean_net_client_stream_recv(b_lean_obj_arg cli_obj,
 
         uint64_t now = cli_now_ms();
         if (now >= deadline) {
-            return lean_io_result_mk_ok(lean_box(0)); /* timeout */
+            return lean_io_result_mk_ok(lean_box(0));
         }
         struct pollfd pfd;
         pfd.fd = cli->fd;
@@ -1034,6 +1167,111 @@ LEAN_EXPORT lean_obj_res lean_net_client_ev_grpc_message(b_lean_obj_arg cli_obj,
     return lean_io_result_mk_ok(lean_mk_string(s));
 }
 
+/* ---- HTTP/1.1 Response Framing Completion Check ---- */
+
+static int http1_chunked_is_complete(const uint8_t *body, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        const uint8_t *eol = NULL;
+        for (size_t i = pos; i + 2 <= len; i++) {
+            if (body[i] == '\r' && body[i + 1] == '\n') { eol = body + i; break; }
+        }
+        if (!eol) return 0;
+        size_t sz_len = (size_t)(eol - (body + pos));
+        uint64_t chunk_sz = 0;
+        if (cli_parse_u64_hex_chunk((const char *)(body + pos), sz_len, &chunk_sz) != 0) {
+            return -1;
+        }
+        pos = (size_t)(eol - body) + 2;
+        if (chunk_sz == 0) {
+            /* Consume optional trailers until empty CRLF line. */
+            for (;;) {
+                if (len - pos < 2) return 0;
+                if (body[pos] == '\r' && body[pos + 1] == '\n') return 1;
+                const uint8_t *teol = NULL;
+                for (size_t i = pos; i + 2 <= len; i++) {
+                    if (body[i] == '\r' && body[i + 1] == '\n') { teol = body + i; break; }
+                }
+                if (!teol) return 0;
+                pos = (size_t)(teol - body) + 2;
+            }
+        }
+        if (chunk_sz > len - pos || (len - pos) - (size_t)chunk_sz < 2) return 0;
+        pos += (size_t)chunk_sz + 2;
+    }
+    return 0;
+}
+
+typedef struct {
+    int headers_parsed;
+    size_t hdr_end;
+    int has_content_len;
+    uint64_t content_len;
+    int is_chunked;
+} Http1RespFraming;
+
+/* Returns 1 if full HTTP/1.1 response is buffered, 0 if more bytes needed, -1 on malformed framing. */
+static int http1_resp_check_complete(const CliBuf *buf, Http1RespFraming *st) {
+    const uint8_t *p = cbuf_ptr(buf);
+    size_t avail = cbuf_avail(buf);
+    if (!st->headers_parsed) {
+        size_t hdr_end = 0;
+        int found = 0;
+        for (size_t i = 0; i + 4 <= avail; i++) {
+            if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r' && p[i + 3] == '\n') {
+                hdr_end = i;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) return 0;
+        st->headers_parsed = 1;
+        st->hdr_end = hdr_end;
+
+        char *hdr = cxstrdup_n((const char *)p, hdr_end);
+        if (!hdr) return -1;
+        char *line = strstr(hdr, "\r\n");
+        while (line) {
+            line += 2;
+            char *next = strstr(line, "\r\n");
+            if (next) *next = '\0';
+            char *colon = strchr(line, ':');
+            if (colon) {
+                size_t kl = (size_t)(colon - line);
+                const char *v = colon + 1;
+                while (*v == ' ' || *v == '\t') v++;
+                size_t vl = strlen(v);
+                while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+                if (kl == 14 && strncasecmp(line, "content-length", 14) == 0) {
+                    uint64_t cl = 0;
+                    if (cli_parse_u64_dec(v, vl, &cl) == 0) {
+                        st->has_content_len = 1;
+                        st->content_len = cl;
+                    }
+                } else if (kl == 17 && strncasecmp(line, "transfer-encoding", 17) == 0) {
+                    char *tmp = cxstrdup_n(v, vl);
+                    if (tmp) {
+                        for (char *q = tmp; *q; q++) *q = (char)tolower((unsigned char)*q);
+                        if (strstr(tmp, "chunked") != NULL) st->is_chunked = 1;
+                        free(tmp);
+                    }
+                }
+            }
+            line = next;
+        }
+        free(hdr);
+    }
+
+    size_t body_avail = avail - (st->hdr_end + 4);
+    if (st->is_chunked) {
+        return http1_chunked_is_complete(p + st->hdr_end + 4, body_avail);
+    }
+    if (st->has_content_len) {
+        return (body_avail >= st->content_len) ? 1 : 0;
+    }
+    return 0;
+}
+
 /* ---- Native HTTP/1.1 + TLS 1.3 / mTLS Client ---- */
 
 LEAN_EXPORT lean_obj_res lean_net_http1_request(b_lean_obj_arg host_obj,
@@ -1056,6 +1294,28 @@ LEAN_EXPORT lean_obj_res lean_net_http1_request(b_lean_obj_arg host_obj,
                                                 lean_obj_arg world) {
     (void)world;
     cli_ignore_sigpipe();
+
+    /* Strict CRLF / NUL injection validation BEFORE opening any socket. */
+    if (cli_validate_http_str(method_obj, 0, 0, 0) != 0 ||
+        cli_validate_http_str(path_obj, 0, 0, 1) != 0) {
+        return lean_io_result_mk_error(
+            lean_mk_io_user_error(lean_mk_string("http1 invalid method or path (CRLF/NUL/space rejected)")));
+    }
+    size_t nh = lean_array_size(hdr_names_obj);
+    if (lean_array_size(hdr_vals_obj) < nh) nh = lean_array_size(hdr_vals_obj);
+    int caller_has_host = 0;
+    for (size_t i = 0; i < nh; i++) {
+        b_lean_obj_arg k_obj = lean_array_get_core(hdr_names_obj, i);
+        b_lean_obj_arg v_obj = lean_array_get_core(hdr_vals_obj, i);
+        if (cli_validate_http_str(k_obj, 0, 0, 0) != 0 ||
+            cli_validate_http_str(v_obj, 1, 1, 1) != 0) {
+            return lean_io_result_mk_error(
+                lean_mk_io_user_error(lean_mk_string("http1 invalid header name or value (CRLF/NUL rejected)")));
+        }
+        if (strcasecmp(lean_string_cstr(k_obj), "host") == 0) {
+            caller_has_host = 1;
+        }
+    }
 
     const char *host = lean_string_cstr(host_obj);
     const char *unix_path = lean_string_cstr(unix_path_obj);
@@ -1102,23 +1362,31 @@ LEAN_EXPORT lean_obj_res lean_net_http1_request(b_lean_obj_arg host_obj,
             goto fail_tls;
         }
         SSL_set_bio(ssl, rbio, wbio);
-        const char *sni_host = (sni && sni[0] != '\0') ? sni : (host[0] ? host : "localhost");
-        SSL_set_tlsext_host_name(ssl, sni_host);
+        const char *target = (sni && sni[0] != '\0') ? sni : (host[0] ? host : "localhost");
+        if (cli_configure_tls_host_verify(ssl, target, verify_peer ? 1 : 0) != 0) goto fail_tls;
         if (cli_tls_handshake(fd, ssl, rbio, wbio, &wire_out, deadline) != 0) goto fail_tls;
     }
 
     /* Build HTTP/1.1 request bytes */
     CliBuf req;
     cbuf_init(&req);
-    char line[1024];
-    int n = snprintf(line, sizeof(line), "%s %s HTTP/1.1\r\nHost: %s:%u\r\n",
-                     method, path, host[0] ? host : "localhost", (unsigned)port);
-    if (n <= 0 || (size_t)n >= sizeof(line) || cbuf_append(&req, (const uint8_t *)line, (size_t)n, MAX_WIRE_BUF) != 0) {
+    if (cbuf_append(&req, (const uint8_t *)method, strlen(method), MAX_WIRE_BUF) != 0 ||
+        cbuf_append(&req, (const uint8_t *)" ", 1, MAX_WIRE_BUF) != 0 ||
+        cbuf_append(&req, (const uint8_t *)path, strlen(path), MAX_WIRE_BUF) != 0 ||
+        cbuf_append(&req, (const uint8_t *)" HTTP/1.1\r\n", 11, MAX_WIRE_BUF) != 0) {
         cbuf_free(&req);
         goto fail_io;
     }
-    size_t nh = lean_array_size(hdr_names_obj);
-    if (lean_array_size(hdr_vals_obj) < nh) nh = lean_array_size(hdr_vals_obj);
+    if (!caller_has_host) {
+        char host_hdr[300];
+        format_host_port_header(host, port, unix_path, host_hdr, sizeof(host_hdr));
+        if (cbuf_append(&req, (const uint8_t *)"Host: ", 6, MAX_WIRE_BUF) != 0 ||
+            cbuf_append(&req, (const uint8_t *)host_hdr, strlen(host_hdr), MAX_WIRE_BUF) != 0 ||
+            cbuf_append(&req, (const uint8_t *)"\r\n", 2, MAX_WIRE_BUF) != 0) {
+            cbuf_free(&req);
+            goto fail_io;
+        }
+    }
     for (size_t i = 0; i < nh; i++) {
         const char *k = lean_string_cstr(lean_array_get_core(hdr_names_obj, i));
         const char *v = lean_string_cstr(lean_array_get_core(hdr_vals_obj, i));
@@ -1130,8 +1398,9 @@ LEAN_EXPORT lean_obj_res lean_net_http1_request(b_lean_obj_arg host_obj,
             goto fail_io;
         }
     }
-    n = snprintf(line, sizeof(line), "Content-Length: %zu\r\nConnection: close\r\n\r\n", body_len);
-    if (n <= 0 || cbuf_append(&req, (const uint8_t *)line, (size_t)n, MAX_WIRE_BUF) != 0 ||
+    char cl_line[128];
+    int cl_n = snprintf(cl_line, sizeof(cl_line), "Content-Length: %zu\r\nConnection: close\r\n\r\n", body_len);
+    if (cl_n <= 0 || cbuf_append(&req, (const uint8_t *)cl_line, (size_t)cl_n, MAX_WIRE_BUF) != 0 ||
         cbuf_append(&req, body, body_len, MAX_WIRE_BUF) != 0) {
         cbuf_free(&req);
         goto fail_io;
@@ -1146,8 +1415,9 @@ LEAN_EXPORT lean_obj_res lean_net_http1_request(b_lean_obj_arg host_obj,
         while (off < rl) {
             size_t chunk = rl - off;
             if (chunk > (size_t)INT32_MAX) chunk = (size_t)INT32_MAX;
+            ERR_clear_error();
             int wn = SSL_write(ssl, rp + off, (int)chunk);
-            if (wn <= 0) { cbuf_free(&req); goto fail_io; }
+            if (wn <= 0) { ERR_clear_error(); cbuf_free(&req); goto fail_io; }
             off += (size_t)wn;
             for (;;) {
                 int bn = BIO_read(wbio, tmp, (int)sizeof(tmp));
@@ -1165,8 +1435,10 @@ LEAN_EXPORT lean_obj_res lean_net_http1_request(b_lean_obj_arg host_obj,
     }
     cbuf_free(&req);
 
-    /* Flush request & read full HTTP/1.1 response until EOF (Connection: close) */
+    /* Flush request & read HTTP/1.1 response until complete framing or clean EOF */
     int done_read = 0;
+    Http1RespFraming framing;
+    memset(&framing, 0, sizeof(framing));
     uint8_t tmp[16384];
     while (!done_read) {
         while (cbuf_avail(&wire_out) > 0) {
@@ -1193,6 +1465,7 @@ LEAN_EXPORT lean_obj_res lean_net_http1_request(b_lean_obj_arg host_obj,
                         if (BIO_write(rbio, tmp, (int)rn) <= 0) goto fail_io;
                         uint8_t plain[16384];
                         for (;;) {
+                            ERR_clear_error();
                             int sr = SSL_read(ssl, plain, (int)sizeof(plain));
                             if (sr > 0) {
                                 if (cbuf_append(&raw_resp, plain, (size_t)sr, max_resp) != 0) goto fail_io;
@@ -1200,12 +1473,18 @@ LEAN_EXPORT lean_obj_res lean_net_http1_request(b_lean_obj_arg host_obj,
                                 int err = SSL_get_error(ssl, sr);
                                 if (err == SSL_ERROR_ZERO_RETURN) { done_read = 1; break; }
                                 if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) break;
-                                done_read = 1;
-                                break;
+                                ERR_clear_error();
+                                goto fail_io;
                             }
                         }
                     } else {
                         if (cbuf_append(&raw_resp, tmp, (size_t)rn, max_resp) != 0) goto fail_io;
+                    }
+                    int comp = http1_resp_check_complete(&raw_resp, &framing);
+                    if (comp < 0) goto fail_io;
+                    if (comp > 0) {
+                        done_read = 1;
+                        break;
                     }
                 } else if (rn == 0) {
                     done_read = 1;
@@ -1215,8 +1494,7 @@ LEAN_EXPORT lean_obj_res lean_net_http1_request(b_lean_obj_arg host_obj,
                 } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     break;
                 } else {
-                    done_read = 1;
-                    break;
+                    goto fail_io;
                 }
             }
         }

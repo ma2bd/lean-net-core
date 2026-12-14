@@ -55,11 +55,15 @@ jobs:
           for src in net_transport net_peer net_client; do
             cc $ASAN_FLAGS -I "$LEAN_PREFIX/include" -c "c/${src}.c" -o "/tmp/netcore_asan/${src}.o"
           done
+          cc $ASAN_FLAGS -I "$LEAN_PREFIX/include" -c "Tests/test_helpers.c" -o "/tmp/netcore_asan/test_helpers.o"
           cp .lake/build/lib/libnetcore_ffi.a /tmp/netcore_asan/libnetcore_ffi.a.orig
+          cp .lake/build/c/test_helpers.o /tmp/netcore_asan/test_helpers.o.orig
           ar rcs .lake/build/lib/libnetcore_ffi.a /tmp/netcore_asan/net_transport.o /tmp/netcore_asan/net_peer.o /tmp/netcore_asan/net_client.o
+          cp /tmp/netcore_asan/test_helpers.o .lake/build/c/test_helpers.o
           "$LEAN_PREFIX/bin/clang" -o /tmp/netcore_asan/netcore_test_asan @.lake/build/bin/netcore_test.rsp "$ASAN_SO" "$UBSAN_SO" -Wl,--no-as-needed
           mv /tmp/netcore_asan/libnetcore_ffi.a.orig .lake/build/lib/libnetcore_ffi.a
-          LD_PRELOAD="$ASAN_SO" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/netcore_asan/netcore_test_asan
+          mv /tmp/netcore_asan/test_helpers.o.orig .lake/build/c/test_helpers.o
+          LD_PRELOAD="$ASAN_SO:$UBSAN_SO" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/netcore_asan/netcore_test_asan
 
       - name: Run 3-gate proof-axiom, TCB allowlist, and boundary purity audit
         run: lake env lean Audit.lean

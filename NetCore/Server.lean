@@ -79,32 +79,46 @@ def flushOutbound : Server → IO Unit
   | .portable _ => pure ()
   | .external e => e.flushOut
 
-/-- Send raw formatted HTTP/1.1 response bytes on `connId` (also handles HTTP/2 streams). -/
+/-- Send raw formatted HTTP/1.1 response bytes on `connId` (also handles HTTP/2 streams).
+Set `flush := false` to batch multiple responses and call `srv.flushOutbound` once per tick. -/
 def sendHttp1Raw (srv : Server) (connId : UInt64) (rawHttp : ByteArray)
-    (closeAfter : Bool := true) : IO Unit := do
+    (closeAfter : Bool := true) (flush : Bool := true) : IO Unit := do
   srv.raw.sendHttp1 connId rawHttp (if closeAfter then 1 else 0)
-  srv.flushOutbound
+  if flush then srv.flushOutbound
 
 /-- Format and send a structured `HttpResponse` on `connId`. -/
-def sendHttp1 (srv : Server) (connId : UInt64) (resp : HttpResponse) : IO Unit :=
-  srv.sendHttp1Raw connId (formatHttp1Response resp) (!resp.keepAlive)
+def sendHttp1 (srv : Server) (connId : UInt64) (resp : HttpResponse)
+    (flush : Bool := true) : IO Unit :=
+  srv.sendHttp1Raw connId (formatHttp1Response resp) (!resp.keepAlive) flush
 
-/-- Send one gRPC response payload on `streamId`. -/
-def grpcSendMsg (srv : Server) (streamId : UInt64) (payload : ByteArray) : IO Unit := do
+/-- Send one gRPC response payload on `streamId`.
+Set `flush := false` when batching multiple messages or pairing with `grpcClose` before a single
+`srv.flushOutbound` call. -/
+def grpcSendMsg (srv : Server) (streamId : UInt64) (payload : ByteArray)
+    (flush : Bool := true) : IO Unit := do
   srv.raw.grpcSendMsg streamId payload
-  srv.flushOutbound
+  if flush then srv.flushOutbound
 
 /-- Close a gRPC stream with canonical `GrpcStatus` and optional status message. -/
 def grpcClose (srv : Server) (streamId : UInt64) (status : GrpcStatus := .ok)
-    (message : String := "") : IO Unit := do
+    (message : String := "") (flush : Bool := true) : IO Unit := do
   srv.raw.grpcClose streamId status.toCode message
-  srv.flushOutbound
+  if flush then srv.flushOutbound
 
 /-- Close a gRPC stream with a raw `UInt32` status code and optional status message. -/
 def grpcCloseCode (srv : Server) (streamId : UInt64) (statusCode : UInt32)
-    (message : String := "") : IO Unit := do
+    (message : String := "") (flush : Bool := true) : IO Unit := do
   srv.raw.grpcClose streamId statusCode message
-  srv.flushOutbound
+  if flush then srv.flushOutbound
+
+/-- Send a unary gRPC response payload followed by closing trailers with a single outbound flush
+(coalesces the DATA + trailers frames into one `IORING_OP_SEND` SQE / write). -/
+def sendGrpcUnary (srv : Server) (streamId : UInt64) (payload : ByteArray)
+    (status : GrpcStatus := .ok) (message : String := "")
+    (flush : Bool := true) : IO Unit := do
+  srv.raw.grpcSendMsg streamId payload
+  srv.raw.grpcClose streamId status.toCode message
+  if flush then srv.flushOutbound
 
 /-- Cleanly stop the server (idempotent / double-close safe). -/
 def stop : Server → IO Unit

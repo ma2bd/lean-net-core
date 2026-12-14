@@ -294,7 +294,23 @@ def parseHttp1Response (raw : ByteArray) : Except String HttpClientResponse := d
     | none => false
   let body ← match isChunked with
     | true => decodeChunkedLoop rawBody (rawBody.size + 1) 0 ByteArray.empty
-    | false => .ok rawBody
+    | false => do
+      let clValues := (hdrs.filter fun h => h.1 == "content-length").map Prod.snd
+      match clValues with
+      | [] => pure rawBody
+      | first :: rest =>
+        let some expectedCl := first.trimAscii.toString.toNat?
+          | throw s!"invalid Content-Length header: {first}"
+        for other in rest do
+          let some otherCl := other.trimAscii.toString.toNat?
+            | throw s!"invalid Content-Length header: {other}"
+          if otherCl ≠ expectedCl then
+            throw s!"conflicting Content-Length headers: {expectedCl} vs {otherCl}"
+        if rawBody.size < expectedCl then
+          throw s!"truncated HTTP/1.1 response body (got {rawBody.size} of {expectedCl} bytes)"
+        if rawBody.size > expectedCl then
+          throw s!"HTTP/1.1 response body exceeds Content-Length (got {rawBody.size}, expected {expectedCl})"
+        pure rawBody
   return { status, headers := hdrs, body }
 
 namespace HttpClient

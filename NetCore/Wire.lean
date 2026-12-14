@@ -425,8 +425,9 @@ inductive Endpoint where
   | unix (path : String) (useTls : Bool)
   deriving DecidableEq, Repr
 
-/-- Parse a URL (`http://host:port`, `https://host:port`, `unix:///path`, `unixs:///path`,
-or bare `host:port`) into an `Endpoint`. Accepts `port = 0` for ephemeral OS assignment. -/
+/-- Parse a URL (`http://host:port`, `https://host:port`, `http://[::1]:port`,
+`unix:///path`, `unixs:///path`, or bare `host:port` / `[::1]:port`) into an `Endpoint`.
+IPv6 hosts are returned unbracketed (e.g. `"::1"`). Accepts `port = 0` for ephemeral OS assignment. -/
 def parseEndpoint (url : String) : Except String Endpoint := do
   let u := url.trimAscii.toString
   if u.startsWith "unix://" then
@@ -443,12 +444,26 @@ def parseEndpoint (url : String) : Except String Endpoint := do
       else if u.startsWith "http://" then (false, (u.drop 7).toString)
       else (false, u)
     let hostPort := (stripped.splitOn "/").headD stripped
-    match hostPort.splitOn ":" with
-    | [host, portStr] =>
-      let some p := portStr.toNat? | throw s!"invalid port in endpoint: {url}"
-      if p ≥ 65536 then throw s!"port out of range (expected 0..65535): {p}"
-      let normHost := if host == "localhost" then "127.0.0.1" else host
-      return .tcp normHost p.toUInt16 useTls
-    | _ => throw s!"invalid endpoint (expected [http|https]://host:port or unix://path): {url}"
+    if hostPort.startsWith "[" then
+      match hostPort.splitOn "]" with
+      | [bracketHost, rest] =>
+        let host := (bracketHost.drop 1).toString
+        if host.isEmpty then throw s!"empty IPv6 host in endpoint: {url}"
+        if !rest.startsWith ":" then
+          throw s!"missing port after IPv6 host in endpoint: {url}"
+        let portStr := (rest.drop 1).toString
+        let some p := portStr.toNat? | throw s!"invalid port in endpoint: {url}"
+        if p ≥ 65536 then throw s!"port out of range (expected 0..65535): {p}"
+        return .tcp host p.toUInt16 useTls
+      | _ => throw s!"invalid bracketed IPv6 endpoint: {url}"
+    else
+      match hostPort.splitOn ":" with
+      | [host, portStr] =>
+        if host.isEmpty then throw s!"empty host in endpoint: {url}"
+        let some p := portStr.toNat? | throw s!"invalid port in endpoint: {url}"
+        if p ≥ 65536 then throw s!"port out of range (expected 0..65535): {p}"
+        let normHost := if host == "localhost" then "127.0.0.1" else host
+        return .tcp normHost p.toUInt16 useTls
+      | _ => throw s!"invalid endpoint (expected [http|https]://host:port, [ipv6]:port, or unix://path): {url}"
 
 end NetCore.Wire

@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/event.h>
@@ -46,8 +48,9 @@
  *   `PortableServer.watchFd`).
  * - On Linux, when `use_eventfd_wakeup != 0`, `lean_net_peer_wake_fd` returns
  *   a genuine `eventfd(2)` (8-byte counter readable via `IORING_OP_READ`),
- *   driven by a zero-busy-spin watcher thread with a rearm handshake so it
- *   plugs directly into `Uring.Daemon.LinuxReactor.openStrict (wakeFd? := ...)`.
+ *   driven by a zero-busy-spin watcher thread synchronized via `_Atomic int
+ *   wake_pending` + `rearm_efd` so proactive `peer_poll` ticks never cause
+ *   spurious re-arming or CPU spin.
  */
 
 #define MAX_PEER_CONNS 64
@@ -79,6 +82,7 @@ typedef struct {
     int ev_fd;
     uint16_t bound_port;
     uint32_t max_frame_bytes;
+    int verify_peer_host;
     SSL_CTX *srv_ctx;
     SSL_CTX *cli_ctx;
     PeerConn conns[MAX_PEER_CONNS];
@@ -94,6 +98,7 @@ typedef struct {
     int wake_efd;
     int rearm_efd;
     int stop_efd;
+    _Atomic int wake_pending;
     int watcher_started;
     pthread_t watcher_tid;
 #endif
@@ -119,6 +124,45 @@ static int peer_set_nb_cloexec(int fd) {
     if (fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
     int fdfl = fcntl(fd, F_GETFD, 0);
     if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    return 0;
+}
+
+static void peer_strip_brackets(const char *host, char *out, size_t out_sz) {
+    size_t len = host ? strlen(host) : 0;
+    if (len >= 2 && host[0] == '[' && host[len - 1] == ']') {
+        host++;
+        len -= 2;
+    }
+    if (len >= out_sz) len = out_sz - 1;
+    if (len > 0) memcpy(out, host, len);
+    out[len] = '\0';
+}
+
+static int peer_configure_tls_host_verify(SSL *ssl, const char *host, int verify_host) {
+    char norm[256];
+    peer_strip_brackets(host, norm, sizeof(norm));
+    if (norm[0] == '\0') return verify_host ? -1 : 0;
+
+    struct in_addr v4;
+    struct in6_addr v6;
+    int is_ip = (inet_pton(AF_INET, norm, &v4) == 1 || inet_pton(AF_INET6, norm, &v6) == 1);
+    if (is_ip) {
+        /* RFC 6066 §3 forbids IP literals in SNI; verify against IP SAN when enabled. */
+        if (verify_host) {
+            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), norm) != 1) {
+                return -1;
+            }
+        }
+    } else {
+        if (SSL_set_tlsext_host_name(ssl, norm) != 1) {
+            return -1;
+        }
+        if (verify_host) {
+            if (SSL_set1_host(ssl, norm) != 1) {
+                return -1;
+            }
+        }
+    }
     return 0;
 }
 
@@ -177,11 +221,13 @@ static void *peer_eventfd_watcher(void *arg) {
             break;
         }
         if (fds[0].revents & POLLIN) {
+            /* Mark wake_pending BEFORE signaling wake_efd so lean_net_peer_poll only
+             * writes rearm_efd when a wake was actually emitted (zero busy-spin). */
+            atomic_store_explicit(&net->wake_pending, 1, memory_order_release);
             uint64_t one = 1;
             ssize_t wr = write(net->wake_efd, &one, sizeof(one));
             (void)wr;
 
-            /* Wait until Lean drains peer_poll and re-arms us (or closes). */
             struct pollfd rfds[2];
             rfds[0].fd = net->rearm_efd;
             rfds[0].events = POLLIN;
@@ -211,6 +257,7 @@ static void *peer_eventfd_watcher(void *arg) {
 
 static void peer_conn_close(NetPeer *net, PeerConn *pc) {
     if (pc->ssl) {
+        ERR_clear_error();
         SSL_shutdown(pc->ssl);
         SSL_free(pc->ssl);
         pc->ssl = NULL;
@@ -229,6 +276,7 @@ static void peer_conn_close(NetPeer *net, PeerConn *pc) {
 
 static void peer_out_close(PeerOut *slot) {
     if (slot->ssl) {
+        ERR_clear_error();
         SSL_shutdown(slot->ssl);
         SSL_free(slot->ssl);
         slot->ssl = NULL;
@@ -348,6 +396,7 @@ LEAN_EXPORT lean_obj_res lean_net_peer_start(b_lean_obj_arg host_obj,
                                              b_lean_obj_arg key_obj,
                                              b_lean_obj_arg ca_obj,
                                              uint8_t client_cert_auth,
+                                             uint8_t verify_peer_host,
                                              uint32_t max_frame_bytes,
                                              uint8_t use_eventfd_wakeup,
                                              lean_obj_arg world) {
@@ -365,6 +414,11 @@ LEAN_EXPORT lean_obj_res lean_net_peer_start(b_lean_obj_arg host_obj,
     SSL_CTX *srv_ctx = NULL;
     SSL_CTX *cli_ctx = NULL;
     if (cert_file && cert_file[0] != '\0' && key_file && key_file[0] != '\0') {
+        /* Fail closed: peer TLS requires a trusted CA file so outbound SSL_VERIFY_PEER is never skipped. */
+        if (!ca_file || ca_file[0] == '\0') {
+            return lean_io_result_mk_error(
+                lean_mk_io_user_error(lean_mk_string("peer TLS requires trusted CA file (fail-closed)")));
+        }
         srv_ctx = SSL_CTX_new(TLS_server_method());
         cli_ctx = SSL_CTX_new(TLS_client_method());
         if (!srv_ctx || !cli_ctx) {
@@ -384,72 +438,105 @@ LEAN_EXPORT lean_obj_res lean_net_peer_start(b_lean_obj_arg host_obj,
             SSL_CTX_free(cli_ctx);
             return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("peer TLS cert/key load failed")));
         }
-        if (client_cert_auth && (!ca_file || ca_file[0] == '\0')) {
+        if (SSL_CTX_load_verify_locations(srv_ctx, ca_file, NULL) != 1 ||
+            SSL_CTX_load_verify_locations(cli_ctx, ca_file, NULL) != 1) {
             SSL_CTX_free(srv_ctx);
             SSL_CTX_free(cli_ctx);
-            return lean_io_result_mk_error(
-                lean_mk_io_user_error(lean_mk_string("peer clientCertAuth requires trusted CA file")));
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("peer TLS CA load failed")));
         }
-        if (ca_file && ca_file[0] != '\0') {
-            if (SSL_CTX_load_verify_locations(srv_ctx, ca_file, NULL) != 1 ||
-                SSL_CTX_load_verify_locations(cli_ctx, ca_file, NULL) != 1) {
-                SSL_CTX_free(srv_ctx);
-                SSL_CTX_free(cli_ctx);
-                return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("peer TLS CA load failed")));
-            }
-            SSL_CTX_set_verify(cli_ctx, SSL_VERIFY_PEER, NULL);
-            if (client_cert_auth) {
-                SSL_CTX_set_verify(srv_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
-            }
+        SSL_CTX_set_verify(cli_ctx, SSL_VERIFY_PEER, NULL);
+        if (client_cert_auth) {
+            SSL_CTX_set_verify(srv_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
         }
     }
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        if (srv_ctx) SSL_CTX_free(srv_ctx);
-        if (cli_ctx) SSL_CTX_free(cli_ctx);
-        return lean_io_result_mk_error(lean_decode_io_error(errno, lean_mk_string("peer socket")));
-    }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    char norm_host[256];
+    peer_strip_brackets(host, norm_host, sizeof(norm_host));
+    struct in6_addr v6addr;
+    int is_v6 = (norm_host[0] != '\0' && inet_pton(AF_INET6, norm_host, &v6addr) == 1);
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (!host || host[0] == '\0' || strcmp(host, "0.0.0.0") == 0) {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else {
-        const char *ip = (strcmp(host, "localhost") == 0) ? "127.0.0.1" : host;
-        if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
-            struct addrinfo hints, *res = NULL;
-            memset(&hints, 0, sizeof(hints));
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-            if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
-                close(fd);
-                if (srv_ctx) SSL_CTX_free(srv_ctx);
-                if (cli_ctx) SSL_CTX_free(cli_ctx);
-                return lean_io_result_mk_error(
-                    lean_mk_io_user_error(lean_mk_string("peer bind host resolution failed")));
-            }
-            addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
-            freeaddrinfo(res);
-        }
-    }
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int err = errno;
-        close(fd);
-        if (srv_ctx) SSL_CTX_free(srv_ctx);
-        if (cli_ctx) SSL_CTX_free(cli_ctx);
-        return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer bind")));
-    }
+    int fd = -1;
     uint16_t bound_port = port;
-    struct sockaddr_in bound;
-    socklen_t blen = sizeof(bound);
-    if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) {
-        bound_port = ntohs(bound.sin_port);
+    int one = 1;
+
+    if (is_v6) {
+        fd = socket(AF_INET6, SOCK_STREAM, 0);
+        if (fd < 0) {
+            int err = errno;
+            if (srv_ctx) SSL_CTX_free(srv_ctx);
+            if (cli_ctx) SSL_CTX_free(cli_ctx);
+            return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer socket")));
+        }
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        if (strcmp(norm_host, "::") == 0) {
+            int zero = 0;
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+        }
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_port = htons(port);
+        addr6.sin6_addr = v6addr;
+        if (bind(fd, (struct sockaddr *)&addr6, sizeof(addr6)) != 0) {
+            int err = errno;
+            close(fd);
+            if (srv_ctx) SSL_CTX_free(srv_ctx);
+            if (cli_ctx) SSL_CTX_free(cli_ctx);
+            return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer bind")));
+        }
+        struct sockaddr_in6 bound6;
+        socklen_t blen = sizeof(bound6);
+        if (getsockname(fd, (struct sockaddr *)&bound6, &blen) == 0) {
+            bound_port = ntohs(bound6.sin6_port);
+        }
+    } else {
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            int err = errno;
+            if (srv_ctx) SSL_CTX_free(srv_ctx);
+            if (cli_ctx) SSL_CTX_free(cli_ctx);
+            return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer socket")));
+        }
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        if (norm_host[0] == '\0' || strcmp(norm_host, "0.0.0.0") == 0) {
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        } else {
+            const char *ip = (strcmp(norm_host, "localhost") == 0) ? "127.0.0.1" : norm_host;
+            if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+                struct addrinfo hints, *res = NULL;
+                memset(&hints, 0, sizeof(hints));
+                hints.ai_family = AF_INET;
+                hints.ai_socktype = SOCK_STREAM;
+                if (getaddrinfo(norm_host, NULL, &hints, &res) != 0 || !res) {
+                    close(fd);
+                    if (srv_ctx) SSL_CTX_free(srv_ctx);
+                    if (cli_ctx) SSL_CTX_free(cli_ctx);
+                    return lean_io_result_mk_error(
+                        lean_mk_io_user_error(lean_mk_string("peer bind host resolution failed")));
+                }
+                addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+                freeaddrinfo(res);
+            }
+        }
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            int err = errno;
+            close(fd);
+            if (srv_ctx) SSL_CTX_free(srv_ctx);
+            if (cli_ctx) SSL_CTX_free(cli_ctx);
+            return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer bind")));
+        }
+        struct sockaddr_in bound;
+        socklen_t blen = sizeof(bound);
+        if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) {
+            bound_port = ntohs(bound.sin_port);
+        }
     }
 
     if (listen(fd, 64) != 0) {
@@ -478,6 +565,7 @@ LEAN_EXPORT lean_obj_res lean_net_peer_start(b_lean_obj_arg host_obj,
     net->ev_fd = -1;
     net->bound_port = bound_port;
     net->max_frame_bytes = max_frame;
+    net->verify_peer_host = verify_peer_host ? 1 : 0;
     net->srv_ctx = srv_ctx;
     net->cli_ctx = cli_ctx;
     for (int i = 0; i < MAX_PEER_CONNS; i++) net->conns[i].fd = -1;
@@ -490,6 +578,7 @@ LEAN_EXPORT lean_obj_res lean_net_peer_start(b_lean_obj_arg host_obj,
     net->wake_efd = -1;
     net->rearm_efd = -1;
     net->stop_efd = -1;
+    atomic_init(&net->wake_pending, 0);
     net->ev_fd = epoll_create1(EPOLL_CLOEXEC);
 #endif
     if (net->ev_fd < 0) {
@@ -619,12 +708,14 @@ LEAN_EXPORT lean_obj_res lean_net_peer_poll(b_lean_obj_arg peer_obj, lean_obj_ar
 
         if (pc->len < 12 || pc->len < 12 + (size_t)read_u32_be(pc->buf + 8)) {
             if (pc->ssl && !pc->tls_ready) {
+                ERR_clear_error();
                 int r = SSL_accept(pc->ssl);
                 if (r == 1) {
                     pc->tls_ready = 1;
                 } else {
                     int err = SSL_get_error(pc->ssl, r);
                     if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                        ERR_clear_error();
                         peer_conn_close(net, pc);
                     }
                     continue;
@@ -633,6 +724,7 @@ LEAN_EXPORT lean_obj_res lean_net_peer_poll(b_lean_obj_arg peer_obj, lean_obj_ar
             for (;;) {
                 ssize_t n;
                 if (pc->ssl) {
+                    ERR_clear_error();
                     int r = SSL_read(pc->ssl, tmp, (int)sizeof(tmp));
                     if (r > 0) {
                         n = (ssize_t)r;
@@ -641,6 +733,7 @@ LEAN_EXPORT lean_obj_res lean_net_peer_poll(b_lean_obj_arg peer_obj, lean_obj_ar
                         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
                             break;
                         }
+                        ERR_clear_error();
                         peer_conn_close(net, pc);
                         break;
                     }
@@ -678,16 +771,19 @@ LEAN_EXPORT lean_obj_res lean_net_peer_poll(b_lean_obj_arg peer_obj, lean_obj_ar
                 continue;
             }
             if (pc->len >= 12 + (size_t)plen) {
+                uint8_t *copy = NULL;
+                if (plen > 0) {
+                    copy = (uint8_t *)malloc(plen);
+                    if (!copy) {
+                        /* Never deliver a corrupted 0-byte frame on OOM: drop/close cleanly. */
+                        peer_conn_close(net, pc);
+                        continue;
+                    }
+                    memcpy(copy, pc->buf + 12, plen);
+                }
                 net->last_from_id = from_id;
                 net->last_len = plen;
-                if (plen > 0) {
-                    net->last_payload = (uint8_t *)malloc(plen);
-                    if (net->last_payload) {
-                        memcpy(net->last_payload, pc->buf + 12, plen);
-                    } else {
-                        net->last_len = 0;
-                    }
-                }
+                net->last_payload = copy;
                 size_t rem = pc->len - (12 + (size_t)plen);
                 if (rem > 0) memmove(pc->buf, pc->buf + 12 + plen, rem);
                 pc->len = rem;
@@ -699,7 +795,8 @@ LEAN_EXPORT lean_obj_res lean_net_peer_poll(b_lean_obj_arg peer_obj, lean_obj_ar
 
     ev_drain(net->ev_fd);
 #ifdef PEER_USE_EPOLL
-    if (net->rearm_efd >= 0) {
+    if (net->rearm_efd >= 0 &&
+        atomic_exchange_explicit(&net->wake_pending, 0, memory_order_acq_rel) == 1) {
         uint64_t one = 1;
         ssize_t wr = write(net->rearm_efd, &one, sizeof(one));
         (void)wr;
@@ -725,8 +822,11 @@ LEAN_EXPORT lean_obj_res lean_net_peer_last_payload(b_lean_obj_arg peer_obj, lea
     return lean_io_result_mk_ok(arr);
 }
 
-static int peer_connect_out(const char *host, uint16_t port, SSL_CTX *cli_ctx, SSL **out_ssl) {
+static int peer_connect_out(const char *host, uint16_t port, SSL_CTX *cli_ctx,
+                            int verify_peer_host, SSL **out_ssl) {
     *out_ssl = NULL;
+    char norm_host[256];
+    peer_strip_brackets(host, norm_host, sizeof(norm_host));
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
     struct addrinfo hints;
@@ -734,7 +834,7 @@ static int peer_connect_out(const char *host, uint16_t port, SSL_CTX *cli_ctx, S
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *res = NULL;
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+    if (getaddrinfo(norm_host, port_str, &hints, &res) != 0 || !res) {
         return -1;
     }
 
@@ -763,7 +863,7 @@ static int peer_connect_out(const char *host, uint16_t port, SSL_CTX *cli_ctx, S
             pfd.fd = fd;
             pfd.events = POLLOUT;
             pfd.revents = 0;
-            int pr = poll(&pfd, 1, 50); /* 50ms connect cap */
+            int pr = poll(&pfd, 1, 50);
             int so_err = 0;
             socklen_t so_len = sizeof(so_err);
             if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
@@ -777,7 +877,6 @@ static int peer_connect_out(const char *host, uint16_t port, SSL_CTX *cli_ctx, S
     freeaddrinfo(res);
     if (fd < 0) return -1;
 
-    /* Switch to bounded blocking timeouts for frame writes & TLS handshake */
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     struct timeval tv;
@@ -792,8 +891,15 @@ static int peer_connect_out(const char *host, uint16_t port, SSL_CTX *cli_ctx, S
             close(fd);
             return -1;
         }
+        if (peer_configure_tls_host_verify(ssl, norm_host, verify_peer_host) != 0) {
+            SSL_free(ssl);
+            close(fd);
+            return -1;
+        }
         SSL_set_fd(ssl, fd);
+        ERR_clear_error();
         if (SSL_connect(ssl) != 1) {
+            ERR_clear_error();
             SSL_free(ssl);
             close(fd);
             return -1;
@@ -810,8 +916,12 @@ static int peer_write_all(int fd, SSL *ssl, const uint8_t *buf, size_t total) {
         if (ssl) {
             size_t chunk = total - off;
             if (chunk > (size_t)INT32_MAX) chunk = (size_t)INT32_MAX;
+            ERR_clear_error();
             int r = SSL_write(ssl, buf + off, (int)chunk);
-            if (r <= 0) return -1;
+            if (r <= 0) {
+                ERR_clear_error();
+                return -1;
+            }
             n = (ssize_t)r;
         } else {
             n = send(fd, buf + off, total - off, PEER_SEND_FLAGS);
@@ -944,7 +1054,7 @@ LEAN_EXPORT lean_obj_res lean_net_peer_send_pooled(b_lean_obj_arg peer_obj,
         if (now_ms < slot->fail_until_ms) {
             return lean_io_result_mk_ok(lean_box(0));
         }
-        slot->fd = peer_connect_out(host, port, net->cli_ctx, &slot->ssl);
+        slot->fd = peer_connect_out(host, port, net->cli_ctx, net->verify_peer_host, &slot->ssl);
         if (slot->fd < 0) {
             slot->fail_until_ms = now_ms + 150;
             return lean_io_result_mk_ok(lean_box(0));
@@ -955,7 +1065,7 @@ LEAN_EXPORT lean_obj_res lean_net_peer_send_pooled(b_lean_obj_arg peer_obj,
     if (peer_send_frame_fd(slot->fd, slot->ssl, from_id, data, len, net->max_frame_bytes) != 0) {
         peer_out_close(slot);
         if (had_open) {
-            slot->fd = peer_connect_out(host, port, net->cli_ctx, &slot->ssl);
+            slot->fd = peer_connect_out(host, port, net->cli_ctx, net->verify_peer_host, &slot->ssl);
             if (slot->fd >= 0) {
                 slot->fail_until_ms = 0;
                 if (peer_send_frame_fd(slot->fd, slot->ssl, from_id, data, len, net->max_frame_bytes) == 0) {

@@ -18,7 +18,7 @@ open NetCore.Wire NetCore.Grpc NetCore.FFI
 
 /-- Listener bind target for `PortableServer.start`. -/
 structure BindConfig where
-  /-- IPv4 bind host (ignored when `unixPath` is non-empty). -/
+  /-- IPv4 or IPv6 bind host (`"127.0.0.1"`, `"0.0.0.0"`, `"::1"`, `"::"`; ignored when `unixPath` is non-empty). -/
   host : String := "127.0.0.1"
   /-- TCP port (`0` selects an OS-assigned ephemeral port, queryable via `boundPort`). -/
   port : UInt16 := 0

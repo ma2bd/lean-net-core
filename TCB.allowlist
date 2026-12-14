@@ -24,9 +24,7 @@ extern NetCore.FFI.RawServer.grpcClose
 extern NetCore.FFI.RawServer.grpcSendMsg
 extern NetCore.FFI.RawServer.poll
 extern NetCore.FFI.RawServer.popEvent
-extern NetCore.FFI.RawServer.resetShutdownFlag
 extern NetCore.FFI.RawServer.sendHttp1
-extern NetCore.FFI.RawServer.sendSelfSigterm
 extern NetCore.FFI.RawServer.start
 extern NetCore.FFI.RawServer.startSansIo
 extern NetCore.FFI.RawServer.stop

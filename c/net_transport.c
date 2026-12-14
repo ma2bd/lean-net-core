@@ -8,6 +8,7 @@
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,10 +45,11 @@
  *   objects with explicit closed guards (double-close safe, zero UAF).
  * - Multiplexes plaintext HTTP/1.1 + HTTP/2 prior-knowledge (h2c) AND
  *   OpenSSL 3 memory-BIO TLS 1.3/1.2+ ALPN (h2 + http/1.1) with optional mTLS
- *   client X.509 CN extraction on a single listener (TCP or AF_UNIX).
+ *   client X.509 CN extraction on one listener (IPv4, IPv6, or AF_UNIX).
  * - Supports external_io = 1 sans-I/O mode (e.g. for lean-io-uring LinuxReactor).
- * - Multi-thread-safe SIGINT/SIGTERM wakeup via async-signal-safe sigaction
- *   writing 1 byte to a non-blocking self-pipe registered in kqueue/epoll.
+ * - Multi-thread-safe, multi-server-safe SIGINT/SIGTERM wakeup via an
+ *   async-signal-safe sigaction handler writing 1 byte to active self-pipes,
+ *   restoring previous sigactions before closing the last wake pipe.
  */
 
 #define HTTP2_PREFACE "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -61,22 +63,39 @@
 #define MAX_PLAIN_IN_BYTES (32u * 1024u * 1024u)
 #define MAX_QUEUED_EVENTS 65536u
 #define MAX_POLL_EVENTS 64
+#define MAX_SIG_WAKE_FDS 8
+#define MAX_H2_RESP_HEADERS 64
 
 #define WATCH_FD_SENTINEL   ((void *)(uintptr_t)1)
 #define SIG_WAKEUP_SENTINEL ((void *)(uintptr_t)2)
 
+/* ---- Async-Signal-Safe Multi-Server Shutdown Wakeup ---- */
+
 static volatile sig_atomic_t g_shutdown_requested = 0;
-static volatile sig_atomic_t g_sig_write_fd = -1;
+static _Atomic int g_sig_wake_fds[MAX_SIG_WAKE_FDS];
+static pthread_once_t g_sig_init_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_sig_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_sig_refcount = 0;
+static struct sigaction g_prev_sigint;
+static struct sigaction g_prev_sigterm;
+
+static void init_sig_slots(void) {
+    for (int i = 0; i < MAX_SIG_WAKE_FDS; i++) {
+        atomic_init(&g_sig_wake_fds[i], -1);
+    }
+}
 
 static void on_shutdown_signal(int sig) {
     int saved_errno = errno;
     (void)sig;
     g_shutdown_requested = 1;
-    int fd = (int)g_sig_write_fd;
-    if (fd >= 0) {
-        uint8_t b = 1;
-        ssize_t r = write(fd, &b, 1);
-        (void)r;
+    for (int i = 0; i < MAX_SIG_WAKE_FDS; i++) {
+        int fd = atomic_load_explicit(&g_sig_wake_fds[i], memory_order_acquire);
+        if (fd >= 0) {
+            uint8_t b = 1;
+            ssize_t r = write(fd, &b, 1);
+            (void)r;
+        }
     }
     errno = saved_errno;
 }
@@ -89,16 +108,50 @@ static void ignore_sigpipe_once(void) {
     sigaction(SIGPIPE, &sa, NULL);
 }
 
-static void install_shutdown_handlers(int wake_write_fd) {
-    g_shutdown_requested = 0;
-    g_sig_write_fd = (sig_atomic_t)wake_write_fd;
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_shutdown_signal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+static int register_sig_wake_fd(int wake_write_fd) {
+    pthread_once(&g_sig_init_once, init_sig_slots);
+    pthread_mutex_lock(&g_sig_mu);
+    int slot = -1;
+    for (int i = 0; i < MAX_SIG_WAKE_FDS; i++) {
+        if (atomic_load_explicit(&g_sig_wake_fds[i], memory_order_relaxed) < 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= 0) {
+        if (g_sig_refcount == 0) {
+            g_shutdown_requested = 0;
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = on_shutdown_signal;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = 0;
+            sigaction(SIGINT, &sa, &g_prev_sigint);
+            sigaction(SIGTERM, &sa, &g_prev_sigterm);
+        }
+        atomic_store_explicit(&g_sig_wake_fds[slot], wake_write_fd, memory_order_release);
+        g_sig_refcount++;
+    }
+    pthread_mutex_unlock(&g_sig_mu);
+    return slot;
+}
+
+static void unregister_sig_wake_fd(int slot) {
+    if (slot < 0 || slot >= MAX_SIG_WAKE_FDS) return;
+    pthread_once(&g_sig_init_once, init_sig_slots);
+    pthread_mutex_lock(&g_sig_mu);
+    atomic_store_explicit(&g_sig_wake_fds[slot], -1, memory_order_release);
+    if (g_sig_refcount > 0) {
+        g_sig_refcount--;
+        if (g_sig_refcount == 0) {
+            /* Restore previous signal handlers BEFORE the caller closes sig_pipe[1]
+             * so no in-flight handler can write into a recycled fd. */
+            sigaction(SIGINT, &g_prev_sigint, NULL);
+            sigaction(SIGTERM, &g_prev_sigterm, NULL);
+            g_shutdown_requested = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_sig_mu);
 }
 
 static int set_nonblocking_cloexec(int fd) {
@@ -112,7 +165,7 @@ static int set_nonblocking_cloexec(int fd) {
     return 0;
 }
 
-/* ---- Growable Ring-like ByteBuf with hard upper cap ---- */
+/* ---- Growable ByteBuf with hard upper cap ---- */
 
 typedef struct {
     uint8_t *data;
@@ -238,6 +291,17 @@ static int parse_u64_hex_chunk(const char *s, size_t len, uint64_t *out) {
     return 0;
 }
 
+static void strip_ipv6_brackets(const char *host, char *out, size_t out_sz) {
+    size_t len = host ? strlen(host) : 0;
+    if (len >= 2 && host[0] == '[' && host[len - 1] == ']') {
+        host++;
+        len -= 2;
+    }
+    if (len >= out_sz) len = out_sz - 1;
+    if (len > 0) memcpy(out, host, len);
+    out[len] = '\0';
+}
+
 /* ---- Event Queue & Protocol Structures ---- */
 
 typedef struct EventNode {
@@ -291,7 +355,8 @@ struct NetConn {
     int fd;
     NetServer *srv;
     ConnProto proto;
-    int closing;
+    int closing;    /* graceful close requested (clean EOF or Connection: close) */
+    int fatal_err;  /* fatal TLS/protocol/buffer error (halt I/O immediately) */
     int want_write;
     int pending_events;
 
@@ -318,6 +383,7 @@ struct NetServer {
     int listen_fd;
     int ev_fd;
     int sig_pipe[2];
+    int sig_slot;
     int external_io;
     int is_unix;
     uint16_t bound_port;
@@ -336,25 +402,30 @@ struct NetServer {
     EventNode current_ev;
 };
 
-static void push_event(NetServer *srv, uint8_t kind, uint64_t id,
-                       const char *method, const char *path,
-                       const char *token, const char *cn,
-                       const uint8_t *payload, size_t payload_len) {
-    if (srv->ev_count >= MAX_QUEUED_EVENTS) return;
+static int push_event(NetServer *srv, uint8_t kind, uint64_t id,
+                      const char *method, const char *path,
+                      const char *token, const char *cn,
+                      const uint8_t *payload, size_t payload_len) {
+    if (srv->ev_count >= MAX_QUEUED_EVENTS) return -1;
     EventNode *node = (EventNode *)calloc(1, sizeof(EventNode));
-    if (!node) return;
+    if (!node) return -1;
     node->kind = kind;
     node->id = id;
     node->method = xstrdup(method ? method : "");
     node->path = xstrdup(path ? path : "");
     node->token = xstrdup(token ? token : "");
     node->cn = xstrdup(cn ? cn : "");
+    if (!node->method || !node->path || !node->token || !node->cn) {
+        event_free_fields(node);
+        free(node);
+        return -1;
+    }
     if (payload_len > 0 && payload) {
         node->payload = (uint8_t *)malloc(payload_len);
         if (!node->payload) {
             event_free_fields(node);
             free(node);
-            return;
+            return -1;
         }
         memcpy(node->payload, payload, payload_len);
         node->payload_len = payload_len;
@@ -366,6 +437,7 @@ static void push_event(NetServer *srv, uint8_t kind, uint64_t id,
         srv->ev_head = srv->ev_tail = node;
     }
     srv->ev_count++;
+    return 0;
 }
 
 static uint64_t make_global_stream_id(uint64_t conn_id, int32_t stream_id) {
@@ -452,6 +524,7 @@ static void drain_tls_wbio(NetConn *c) {
         int n = BIO_read(c->wbio, tmp, (int)sizeof(tmp));
         if (n > 0) {
             if (buf_append_bounded(&c->wire_out, tmp, (size_t)n, MAX_WIRE_OUT_BYTES) != 0) {
+                c->fatal_err = 1;
                 c->closing = 1;
                 break;
             }
@@ -462,13 +535,14 @@ static void drain_tls_wbio(NetConn *c) {
 }
 
 static void conn_queue_plain_out(NetConn *c, const uint8_t *data, size_t len) {
-    if (len == 0 || c->closing) return;
+    if (len == 0 || c->fatal_err) return;
     if (c->ssl) {
         size_t off = 0;
         int retries = 0;
         while (off < len) {
             size_t chunk = len - off;
             if (chunk > (size_t)INT32_MAX) chunk = (size_t)INT32_MAX;
+            ERR_clear_error();
             int n = SSL_write(c->ssl, data + off, (int)chunk);
             if (n > 0) {
                 off += (size_t)n;
@@ -481,12 +555,14 @@ static void conn_queue_plain_out(NetConn *c, const uint8_t *data, size_t len) {
                     retries++;
                     continue;
                 }
+                c->fatal_err = 1;
                 c->closing = 1;
                 break;
             }
         }
     } else {
         if (buf_append_bounded(&c->wire_out, data, len, MAX_WIRE_OUT_BYTES) != 0) {
+            c->fatal_err = 1;
             c->closing = 1;
         }
     }
@@ -503,6 +579,7 @@ static void conn_try_flush(NetConn *c) {
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
         } else {
+            c->fatal_err = 1;
             c->closing = 1;
             break;
         }
@@ -516,6 +593,7 @@ static void h2_flush(NetConn *c) {
         const uint8_t *data = NULL;
         nghttp2_ssize n = nghttp2_session_mem_send2(c->h2, &data);
         if (n < 0) {
+            c->fatal_err = 1;
             c->closing = 1;
             return;
         }
@@ -619,12 +697,16 @@ static void drain_grpc_in_frames(NetConn *c, GrpcStream *s) {
         if (buf_avail(&s->in_buf) < 5 + (size_t)msg_len) {
             return;
         }
-        push_event(c->srv, 2, make_global_stream_id(c->id, s->stream_id),
-                   s->method_path ? s->method_path : "",
-                   "",
-                   s->token ? s->token : "",
-                   c->peer_cn ? c->peer_cn : "",
-                   p + 5, msg_len);
+        if (push_event(c->srv, 2, make_global_stream_id(c->id, s->stream_id),
+                       s->method_path ? s->method_path : "",
+                       "",
+                       s->token ? s->token : "",
+                       c->peer_cn ? c->peer_cn : "",
+                       p + 5, msg_len) != 0) {
+            c->fatal_err = 1;
+            c->closing = 1;
+            return;
+        }
         buf_consume(&s->in_buf, 5 + (size_t)msg_len);
     }
 }
@@ -668,10 +750,12 @@ static int on_frame_recv_cb(nghttp2_session *session,
         if (s && !s->is_grpc && s->method_path) {
             uint64_t tagged_id = (1ULL << 63) | make_global_stream_id(c->id, s->stream_id);
             const char *m = s->http_method ? s->http_method : "GET";
-            push_event(c->srv, 1, tagged_id, m, s->method_path,
-                       s->token ? s->token : "",
-                       c->peer_cn ? c->peer_cn : "",
-                       buf_ptr(&s->in_buf), buf_avail(&s->in_buf));
+            if (push_event(c->srv, 1, tagged_id, m, s->method_path,
+                           s->token ? s->token : "",
+                           c->peer_cn ? c->peer_cn : "",
+                           buf_ptr(&s->in_buf), buf_avail(&s->in_buf)) != 0) {
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
+            }
             buf_consume(&s->in_buf, buf_avail(&s->in_buf));
         }
     }
@@ -683,8 +767,8 @@ static int on_stream_close_cb(nghttp2_session *session, int32_t stream_id,
     (void)session;
     (void)error_code;
     NetConn *c = (NetConn *)user_data;
-    push_event(c->srv, 3, make_global_stream_id(c->id, stream_id),
-               "", "", "", "", NULL, 0);
+    (void)push_event(c->srv, 3, make_global_stream_id(c->id, stream_id),
+                     "", "", "", "", NULL, 0);
     remove_stream(c, stream_id);
     return 0;
 }
@@ -806,6 +890,7 @@ static int init_h2_session(NetConn *c) {
 
 static void send_http1_error_close(NetConn *c, const char *resp) {
     conn_queue_plain_out(c, (const uint8_t *)resp, strlen(resp));
+    c->fatal_err = 1;
     c->closing = 1;
     conn_try_flush(c);
 }
@@ -837,6 +922,7 @@ static int try_parse_http1(NetConn *c) {
 
     char *hdr = xstrdup_n((const char *)p, hdr_end);
     if (!hdr) {
+        c->fatal_err = 1;
         c->closing = 1;
         return 0;
     }
@@ -846,6 +932,7 @@ static int try_parse_http1(NetConn *c) {
     char *req_line = xstrdup_n(hdr, first_len);
     if (!req_line) {
         free(hdr);
+        c->fatal_err = 1;
         c->closing = 1;
         return 0;
     }
@@ -858,6 +945,7 @@ static int try_parse_http1(NetConn *c) {
             "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return 0;
     }
+    /* Preserve full target including optional ?query consistently with HTTP/2 :path. */
     char *method = xstrdup_n(req_line, (size_t)(sp1 - req_line));
     char *raw_path = xstrdup_n(sp1 + 1, (size_t)(sp2 - (sp1 + 1)));
     free(req_line);
@@ -865,15 +953,15 @@ static int try_parse_http1(NetConn *c) {
         free(method);
         free(raw_path);
         free(hdr);
+        c->fatal_err = 1;
         c->closing = 1;
         return 0;
     }
-    char *q = strchr(raw_path, '?');
-    if (q) *q = '\0';
 
     size_t content_len = 0;
     int has_content_len = 0;
     int is_chunked = 0;
+    int unsupported_te = 0;
     int bad_headers = 0;
     char *token = NULL;
     char *cur = line_end ? line_end + 2 : hdr + strlen(hdr);
@@ -898,11 +986,10 @@ static int try_parse_http1(NetConn *c) {
                     has_content_len = 1;
                 }
             } else if (nlen == 17 && strncasecmp(cur, "transfer-encoding", 17) == 0) {
-                char *tmp = xstrdup_n(v, vlen);
-                if (tmp) {
-                    for (char *q2 = tmp; *q2; q2++) *q2 = (char)tolower((unsigned char)*q2);
-                    if (strstr(tmp, "chunked") != NULL) is_chunked = 1;
-                    free(tmp);
+                if (vlen == 7 && strncasecmp(v, "chunked", 7) == 0) {
+                    is_chunked = 1;
+                } else {
+                    unsupported_te = 1;
                 }
             } else if ((nlen == 13 && strncasecmp(cur, "authorization", 13) == 0) ||
                        (nlen == 5 && strncasecmp(cur, "token", 5) == 0)) {
@@ -914,6 +1001,15 @@ static int try_parse_http1(NetConn *c) {
         cur = next + 2;
     }
     free(hdr);
+
+    if (unsupported_te) {
+        free(method);
+        free(raw_path);
+        free(token);
+        send_http1_error_close(c,
+            "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return 0;
+    }
 
     /* Reject HTTP/1.1 request smuggling (conflicting CL or TE + CL). */
     if (bad_headers || (is_chunked && has_content_len)) {
@@ -947,9 +1043,33 @@ static int try_parse_http1(NetConn *c) {
             size_t chunk_sz = (size_t)parsed_sz;
             pos = (size_t)(eol - p) + 2;
             if (chunk_sz == 0) {
-                if (avail - pos < 2) { buf_free(&decoded); free(method); free(raw_path); free(token); return 0; }
-                pos += 2;
-                done = 1;
+                /* Consume optional chunk trailers until terminating empty CRLF line. */
+                for (;;) {
+                    if (avail - pos < 2) {
+                        buf_free(&decoded); free(method); free(raw_path); free(token);
+                        return 0;
+                    }
+                    if (p[pos] == '\r' && p[pos + 1] == '\n') {
+                        pos += 2;
+                        done = 1;
+                        break;
+                    }
+                    const uint8_t *teol = NULL;
+                    for (size_t i = pos; i + 2 <= avail; i++) {
+                        if (p[i] == '\r' && p[i + 1] == '\n') { teol = p + i; break; }
+                    }
+                    if (!teol) {
+                        if (avail - pos > MAX_HTTP1_HEADER) {
+                            buf_free(&decoded); free(method); free(raw_path); free(token);
+                            send_http1_error_close(c,
+                                "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else {
+                            buf_free(&decoded); free(method); free(raw_path); free(token);
+                        }
+                        return 0;
+                    }
+                    pos = (size_t)(teol - p) + 2;
+                }
                 break;
             }
             if (chunk_sz > MAX_HTTP1_BODY || decoded.len > MAX_HTTP1_BODY - chunk_sz) {
@@ -961,22 +1081,35 @@ static int try_parse_http1(NetConn *c) {
             if (avail - pos < chunk_sz || avail - pos - chunk_sz < 2) {
                 buf_free(&decoded); free(method); free(raw_path); free(token); return 0;
             }
+            /* Strictly verify CRLF terminator after chunk payload. */
+            if (p[pos + chunk_sz] != '\r' || p[pos + chunk_sz + 1] != '\n') {
+                buf_free(&decoded); free(method); free(raw_path); free(token);
+                send_http1_error_close(c,
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return 0;
+            }
             if (buf_append_bounded(&decoded, p + pos, chunk_sz, MAX_HTTP1_BODY) != 0) {
                 buf_free(&decoded); free(method); free(raw_path); free(token);
+                c->fatal_err = 1;
                 c->closing = 1;
                 return 0;
             }
             pos += chunk_sz + 2;
         }
         if (!done) { buf_free(&decoded); free(method); free(raw_path); free(token); return 0; }
-        c->pending_events++;
-        push_event(c->srv, 1, c->id, method, raw_path,
-                   token ? token : "", c->peer_cn ? c->peer_cn : "",
-                   buf_ptr(&decoded), buf_avail(&decoded));
+        int rc = push_event(c->srv, 1, c->id, method, raw_path,
+                            token ? token : "", c->peer_cn ? c->peer_cn : "",
+                            buf_ptr(&decoded), buf_avail(&decoded));
         buf_free(&decoded);
         free(method);
         free(raw_path);
         free(token);
+        if (rc != 0) {
+            c->fatal_err = 1;
+            c->closing = 1;
+            return 0;
+        }
+        c->pending_events++;
         buf_consume(&c->plain_in, pos);
         return 1;
     }
@@ -997,18 +1130,24 @@ static int try_parse_http1(NetConn *c) {
         return 0;
     }
 
-    c->pending_events++;
-    push_event(c->srv, 1, c->id, method, raw_path,
-               token ? token : "", c->peer_cn ? c->peer_cn : "",
-               p + hdr_end + 4, content_len);
+    int rc = push_event(c->srv, 1, c->id, method, raw_path,
+                        token ? token : "", c->peer_cn ? c->peer_cn : "",
+                        p + hdr_end + 4, content_len);
     free(method);
     free(raw_path);
     free(token);
+    if (rc != 0) {
+        c->fatal_err = 1;
+        c->closing = 1;
+        return 0;
+    }
+    c->pending_events++;
     buf_consume(&c->plain_in, total);
     return 1;
 }
 
 static void process_plaintext_in(NetConn *c) {
+    if (c->fatal_err) return;
     if (c->proto == PROTO_DETECT) {
         size_t avail = buf_avail(&c->plain_in);
         if (avail == 0) return;
@@ -1018,6 +1157,7 @@ static void process_plaintext_in(NetConn *c) {
             if (avail < HTTP2_PREFACE_LEN) return;
             c->proto = PROTO_H2;
             if (init_h2_session(c) != 0) {
+                c->fatal_err = 1;
                 c->closing = 1;
                 return;
             }
@@ -1032,6 +1172,7 @@ static void process_plaintext_in(NetConn *c) {
             nghttp2_ssize rv = nghttp2_session_mem_recv2(
                 c->h2, buf_ptr(&c->plain_in), avail);
             if (rv < 0) {
+                c->fatal_err = 1;
                 c->closing = 1;
                 return;
             }
@@ -1039,7 +1180,9 @@ static void process_plaintext_in(NetConn *c) {
             h2_flush(c);
         }
     } else if (c->proto == PROTO_HTTP1) {
-        while (!c->closing && try_parse_http1(c)) {}
+        /* Drain all complete HTTP/1.1 requests even when c->closing == 1 due to
+         * clean peer close_notify/EOF, stopping only on fatal errors or incomplete data. */
+        while (!c->fatal_err && try_parse_http1(c)) {}
     }
 }
 
@@ -1061,7 +1204,7 @@ static void extract_peer_cn(NetConn *c) {
 }
 
 static void conn_feed_wire_bytes(NetConn *c, const uint8_t *buf, size_t n) {
-    if (n == 0 || c->closing) return;
+    if (n == 0 || c->fatal_err) return;
     if (c->ssl) {
         uint8_t tmp[16384];
         size_t off = 0;
@@ -1070,12 +1213,14 @@ static void conn_feed_wire_bytes(NetConn *c, const uint8_t *buf, size_t n) {
             if (chunk > (size_t)INT32_MAX) chunk = (size_t)INT32_MAX;
             int wn = BIO_write(c->rbio, buf + off, (int)chunk);
             if (wn <= 0) {
+                c->fatal_err = 1;
                 c->closing = 1;
                 return;
             }
             off += (size_t)wn;
         }
         if (!c->tls_done) {
+            ERR_clear_error();
             int rv = SSL_accept(c->ssl);
             drain_tls_wbio(c);
             conn_try_flush(c);
@@ -1088,6 +1233,7 @@ static void conn_feed_wire_bytes(NetConn *c, const uint8_t *buf, size_t n) {
                 if (alpn && alpn_len == 2 && memcmp(alpn, "h2", 2) == 0) {
                     c->proto = PROTO_H2;
                     if (init_h2_session(c) != 0) {
+                        c->fatal_err = 1;
                         c->closing = 1;
                         return;
                     }
@@ -1097,6 +1243,8 @@ static void conn_feed_wire_bytes(NetConn *c, const uint8_t *buf, size_t n) {
             } else {
                 int err = SSL_get_error(c->ssl, rv);
                 if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                    ERR_clear_error();
+                    c->fatal_err = 1;
                     c->closing = 1;
                     return;
                 }
@@ -1104,9 +1252,11 @@ static void conn_feed_wire_bytes(NetConn *c, const uint8_t *buf, size_t n) {
         }
         if (c->tls_done) {
             for (;;) {
+                ERR_clear_error();
                 int rn = SSL_read(c->ssl, tmp, (int)sizeof(tmp));
                 if (rn > 0) {
                     if (buf_append_bounded(&c->plain_in, tmp, (size_t)rn, MAX_PLAIN_IN_BYTES) != 0) {
+                        c->fatal_err = 1;
                         c->closing = 1;
                         break;
                     }
@@ -1114,7 +1264,12 @@ static void conn_feed_wire_bytes(NetConn *c, const uint8_t *buf, size_t n) {
                     int err = SSL_get_error(c->ssl, rn);
                     drain_tls_wbio(c);
                     conn_try_flush(c);
-                    if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                    if (err == SSL_ERROR_ZERO_RETURN) {
+                        /* Clean TLS close_notify: still process any decrypted bytes in plain_in. */
+                        c->closing = 1;
+                    } else if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                        ERR_clear_error();
+                        c->fatal_err = 1;
                         c->closing = 1;
                     }
                     break;
@@ -1122,10 +1277,13 @@ static void conn_feed_wire_bytes(NetConn *c, const uint8_t *buf, size_t n) {
             }
             drain_tls_wbio(c);
             conn_try_flush(c);
-            if (!c->closing) process_plaintext_in(c);
+            if (!c->fatal_err && buf_avail(&c->plain_in) > 0) {
+                process_plaintext_in(c);
+            }
         }
     } else {
         if (buf_append_bounded(&c->plain_in, buf, n, MAX_PLAIN_IN_BYTES) != 0) {
+            c->fatal_err = 1;
             c->closing = 1;
             return;
         }
@@ -1139,7 +1297,7 @@ static void handle_conn_readable(NetConn *c) {
         ssize_t n = recv(c->fd, tmp, sizeof(tmp), 0);
         if (n > 0) {
             conn_feed_wire_bytes(c, tmp, (size_t)n);
-            if (c->closing) break;
+            if (c->fatal_err) break;
         } else if (n == 0) {
             c->closing = 1;
             break;
@@ -1148,6 +1306,7 @@ static void handle_conn_readable(NetConn *c) {
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
             break;
         } else {
+            c->fatal_err = 1;
             c->closing = 1;
             break;
         }
@@ -1158,8 +1317,8 @@ static void close_conn(NetServer *srv, NetConn *c) {
     while (c->streams) {
         GrpcStream *s = c->streams;
         c->streams = s->next;
-        push_event(srv, 3, make_global_stream_id(c->id, s->stream_id),
-                   "", "", "", "", NULL, 0);
+        (void)push_event(srv, 3, make_global_stream_id(c->id, s->stream_id),
+                         "", "", "", "", NULL, 0);
         free_stream(s);
     }
     if (c->h2) nghttp2_session_del(c->h2);
@@ -1204,10 +1363,12 @@ static void server_teardown(NetServer *srv) {
     srv->ev_tail = NULL;
     srv->ev_count = 0;
 
+    /* Unregister & restore signal handler BEFORE closing sig_pipe[1]. */
+    if (srv->sig_slot >= 0) {
+        unregister_sig_wake_fd(srv->sig_slot);
+        srv->sig_slot = -1;
+    }
     if (srv->sig_pipe[1] >= 0) {
-        if ((int)g_sig_write_fd == srv->sig_pipe[1]) {
-            g_sig_write_fd = -1;
-        }
         close(srv->sig_pipe[1]);
         srv->sig_pipe[1] = -1;
     }
@@ -1446,6 +1607,7 @@ LEAN_EXPORT lean_obj_res lean_net_transport_start(b_lean_obj_arg host_obj,
     srv->ev_fd = -1;
     srv->sig_pipe[0] = -1;
     srv->sig_pipe[1] = -1;
+    srv->sig_slot = -1;
     srv->next_conn_id = 1;
     srv->client_cert_auth = client_cert_auth ? 1 : 0;
     srv->max_conns = clamp_max_conns(max_conns);
@@ -1490,38 +1652,71 @@ LEAN_EXPORT lean_obj_res lean_net_transport_start(b_lean_obj_arg host_obj,
             goto fail_errno;
         }
     } else {
-        fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) goto fail_errno;
+        char norm_host[256];
+        strip_ipv6_brackets(host, norm_host, sizeof(norm_host));
+        struct in6_addr v6addr;
+        int is_v6 = (norm_host[0] != '\0' && inet_pton(AF_INET6, norm_host, &v6addr) == 1);
         int one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
-        if (!host || host[0] == '\0' || strcmp(host, "0.0.0.0") == 0) {
-            addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        } else {
-            const char *ip = (strcmp(host, "localhost") == 0) ? "127.0.0.1" : host;
-            if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
-                close(fd);
-                server_teardown(srv);
-                free(srv);
-                return lean_io_result_mk_error(
-                    lean_mk_io_user_error(lean_mk_string("invalid IPv4 bind host")));
+
+        if (is_v6) {
+            fd = socket(AF_INET6, SOCK_STREAM, 0);
+            if (fd < 0) goto fail_errno;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            if (strcmp(norm_host, "::") == 0) {
+                int zero = 0;
+                setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
             }
-        }
-        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-            int err = errno;
-            close(fd);
-            errno = err;
-            goto fail_errno;
-        }
-        struct sockaddr_in bound;
-        socklen_t blen = sizeof(bound);
-        if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) {
-            srv->bound_port = ntohs(bound.sin_port);
+            struct sockaddr_in6 addr6;
+            memset(&addr6, 0, sizeof(addr6));
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_port = htons(port);
+            addr6.sin6_addr = v6addr;
+            if (bind(fd, (struct sockaddr *)&addr6, sizeof(addr6)) < 0) {
+                int err = errno;
+                close(fd);
+                errno = err;
+                goto fail_errno;
+            }
+            struct sockaddr_in6 bound6;
+            socklen_t blen = sizeof(bound6);
+            if (getsockname(fd, (struct sockaddr *)&bound6, &blen) == 0) {
+                srv->bound_port = ntohs(bound6.sin6_port);
+            } else {
+                srv->bound_port = port;
+            }
         } else {
-            srv->bound_port = port;
+            fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) goto fail_errno;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(port);
+            if (norm_host[0] == '\0' || strcmp(norm_host, "0.0.0.0") == 0) {
+                addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            } else {
+                const char *ip = (strcmp(norm_host, "localhost") == 0) ? "127.0.0.1" : norm_host;
+                if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+                    close(fd);
+                    server_teardown(srv);
+                    free(srv);
+                    return lean_io_result_mk_error(
+                        lean_mk_io_user_error(lean_mk_string("invalid bind host (expected IPv4, IPv6, or localhost)")));
+                }
+            }
+            if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+                int err = errno;
+                close(fd);
+                errno = err;
+                goto fail_errno;
+            }
+            struct sockaddr_in bound;
+            socklen_t blen = sizeof(bound);
+            if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) {
+                srv->bound_port = ntohs(bound.sin_port);
+            } else {
+                srv->bound_port = port;
+            }
         }
     }
 
@@ -1560,7 +1755,7 @@ LEAN_EXPORT lean_obj_res lean_net_transport_start(b_lean_obj_arg host_obj,
     if (epoll_ctl(srv->ev_fd, EPOLL_CTL_ADD, srv->sig_pipe[0], &ev) < 0) goto fail_errno;
 #endif
 
-    install_shutdown_handlers(srv->sig_pipe[1]);
+    srv->sig_slot = register_sig_wake_fd(srv->sig_pipe[1]);
     return lean_io_result_mk_ok(lean_alloc_external(get_net_server_class(), srv));
 
 fail_errno: {
@@ -1594,6 +1789,7 @@ LEAN_EXPORT lean_obj_res lean_net_transport_start_sansio(b_lean_obj_arg cert_obj
     srv->ev_fd = -1;
     srv->sig_pipe[0] = -1;
     srv->sig_pipe[1] = -1;
+    srv->sig_slot = -1;
     srv->external_io = 1;
     srv->next_conn_id = 1;
     srv->client_cert_auth = client_cert_auth ? 1 : 0;
@@ -1720,7 +1916,8 @@ LEAN_EXPORT lean_obj_res lean_net_transport_poll(b_lean_obj_arg srv_obj,
                 if (events[i].flags & EV_EOF) {
                     c->closing = 1;
                 }
-                if (c->closing && buf_avail(&c->wire_out) == 0 && c->pending_events == 0) {
+                if ((c->fatal_err || (c->closing && c->pending_events == 0)) &&
+                    buf_avail(&c->wire_out) == 0) {
                     close_conn(srv, c);
                 }
             }
@@ -1748,7 +1945,8 @@ LEAN_EXPORT lean_obj_res lean_net_transport_poll(b_lean_obj_arg srv_obj,
                 if (events[i].events & EPOLLIN) handle_conn_readable(c);
                 if (events[i].events & EPOLLOUT) conn_try_flush(c);
                 if (events[i].events & (EPOLLHUP | EPOLLERR)) c->closing = 1;
-                if (c->closing && buf_avail(&c->wire_out) == 0 && c->pending_events == 0) {
+                if ((c->fatal_err || (c->closing && c->pending_events == 0)) &&
+                    buf_avail(&c->wire_out) == 0) {
                     close_conn(srv, c);
                 }
             }
@@ -1821,6 +2019,16 @@ LEAN_EXPORT lean_obj_res lean_net_transport_ev_payload(b_lean_obj_arg srv_obj, l
     return lean_io_result_mk_ok(arr);
 }
 
+static int is_h2_forbidden_resp_header(const char *name) {
+    return (name[0] == '\0' || name[0] == ':' ||
+            strcmp(name, "connection") == 0 ||
+            strcmp(name, "transfer-encoding") == 0 ||
+            strcmp(name, "keep-alive") == 0 ||
+            strcmp(name, "proxy-connection") == 0 ||
+            strcmp(name, "upgrade") == 0 ||
+            strcmp(name, "content-length") == 0);
+}
+
 LEAN_EXPORT lean_obj_res lean_net_transport_send_http1(b_lean_obj_arg srv_obj,
                                                        uint64_t conn_id,
                                                        b_lean_obj_arg raw_obj,
@@ -1842,9 +2050,14 @@ LEAN_EXPORT lean_obj_res lean_net_transport_send_http1(b_lean_obj_arg srv_obj,
         if (!s) return lean_io_result_mk_ok(lean_box(0));
 
         char status_str[8] = "200";
-        char ct_str[128] = "application/json";
         const uint8_t *body = raw;
         size_t body_len = 0;
+        char *hdr_copy = NULL;
+        nghttp2_nv nva[MAX_H2_RESP_HEADERS];
+        size_t n_hdr = 0;
+        nva[n_hdr++] = (nghttp2_nv){ (uint8_t *)":status", (uint8_t *)status_str, 7, 3, NGHTTP2_NV_FLAG_NONE };
+        int has_ct = 0;
+
         for (size_t i = 0; i + 4 <= raw_len; i++) {
             if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
                 body = raw + i + 4;
@@ -1854,46 +2067,62 @@ LEAN_EXPORT lean_obj_res lean_net_transport_send_http1(b_lean_obj_arg srv_obj,
                     if (sp && (size_t)(sp - raw) + 4 <= i) {
                         memcpy(status_str, sp + 1, 3);
                         status_str[3] = '\0';
+                        nva[0].valuelen = strlen(status_str);
                     }
                 }
-                char *hdr_copy = xstrdup_n((const char *)raw, i);
+                hdr_copy = xstrdup_n((const char *)raw, i);
                 if (hdr_copy) {
                     char *line = strstr(hdr_copy, "\r\n");
-                    while (line) {
+                    while (line && n_hdr < MAX_H2_RESP_HEADERS) {
                         line += 2;
                         char *next = strstr(line, "\r\n");
-                        size_t ll = next ? (size_t)(next - line) : strlen(line);
-                        if (ll > 13 && strncasecmp(line, "content-type:", 13) == 0) {
-                            const char *v = line + 13;
-                            size_t vl = ll - 13;
-                            while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
-                            if (vl >= sizeof(ct_str)) vl = sizeof(ct_str) - 1;
-                            memcpy(ct_str, v, vl);
-                            ct_str[vl] = '\0';
-                            break;
+                        if (next) *next = '\0';
+                        char *colon = strchr(line, ':');
+                        if (colon) {
+                            *colon = '\0';
+                            char *k = line;
+                            while (*k == ' ' || *k == '\t') k++;
+                            size_t kl = strlen(k);
+                            while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = '\0';
+                            for (size_t j = 0; j < kl; j++) k[j] = (char)tolower((unsigned char)k[j]);
+
+                            char *v = colon + 1;
+                            while (*v == ' ' || *v == '\t') v++;
+                            size_t vl = strlen(v);
+                            while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) v[--vl] = '\0';
+
+                            if (!is_h2_forbidden_resp_header(k)) {
+                                if (strcmp(k, "content-type") == 0) has_ct = 1;
+                                nva[n_hdr++] = (nghttp2_nv){
+                                    (uint8_t *)k, (uint8_t *)v, kl, vl, NGHTTP2_NV_FLAG_NONE
+                                };
+                            }
                         }
                         line = next;
                     }
-                    free(hdr_copy);
                 }
                 break;
             }
         }
+        if (!has_ct && n_hdr < MAX_H2_RESP_HEADERS) {
+            nva[n_hdr++] = (nghttp2_nv){
+                (uint8_t *)"content-type", (uint8_t *)"application/json", 12, 16, NGHTTP2_NV_FLAG_NONE
+            };
+        }
         if (buf_append_bounded(&s->out_buf, body, body_len, MAX_WIRE_OUT_BYTES) != 0) {
+            free(hdr_copy);
+            c->fatal_err = 1;
             c->closing = 1;
             return lean_io_result_mk_ok(lean_box(0));
         }
         s->headers_sent = 1;
         s->trailers_ready = 1;
         s->trailers_submitted = 1;
-        nghttp2_nv nva[2] = {
-            { (uint8_t *)":status", (uint8_t *)status_str, 7, strlen(status_str), NGHTTP2_NV_FLAG_NONE },
-            { (uint8_t *)"content-type", (uint8_t *)ct_str, 12, strlen(ct_str), NGHTTP2_NV_FLAG_NONE }
-        };
         nghttp2_data_provider2 prd;
         prd.source.ptr = s;
         prd.read_callback = grpc_data_read_cb;
-        nghttp2_submit_response2(c->h2, sid, nva, 2, &prd);
+        nghttp2_submit_response2(c->h2, sid, nva, n_hdr, &prd);
+        free(hdr_copy);
         h2_flush(c);
         return lean_io_result_mk_ok(lean_box(0));
     }
@@ -1942,6 +2171,7 @@ LEAN_EXPORT lean_obj_res lean_net_transport_grpc_send_msg(b_lean_obj_arg srv_obj
     hdr5[4] = (uint8_t)(len & 0xff);
     if (buf_append_bounded(&s->out_buf, hdr5, 5, MAX_WIRE_OUT_BYTES) != 0 ||
         buf_append_bounded(&s->out_buf, data, len, MAX_WIRE_OUT_BYTES) != 0) {
+        c->fatal_err = 1;
         c->closing = 1;
         return lean_io_result_mk_ok(lean_box(0));
     }
@@ -2101,7 +2331,7 @@ LEAN_EXPORT lean_obj_res lean_net_transport_conn_should_close(b_lean_obj_arg srv
     NetServer *srv = unwrap_server(srv_obj);
     NetConn *c = srv ? find_conn(srv, conn_id) : NULL;
     uint8_t sc = 0;
-    if (!c || (c->closing && buf_avail(&c->wire_out) == 0 && c->pending_events == 0)) {
+    if (!c || ((c->fatal_err || (c->closing && c->pending_events == 0)) && buf_avail(&c->wire_out) == 0)) {
         sc = 1;
     }
     return lean_io_result_mk_ok(lean_box(sc));
@@ -2114,18 +2344,5 @@ LEAN_EXPORT lean_obj_res lean_net_transport_conn_close(b_lean_obj_arg srv_obj,
     NetServer *srv = unwrap_server(srv_obj);
     NetConn *c = srv ? find_conn(srv, conn_id) : NULL;
     if (c) close_conn(srv, c);
-    return lean_io_result_mk_ok(lean_box(0));
-}
-
-/* Signal helper for graceful-shutdown tests & self-termination. */
-LEAN_EXPORT lean_obj_res lean_net_send_self_sigterm(lean_obj_arg world) {
-    (void)world;
-    kill(getpid(), SIGTERM);
-    return lean_io_result_mk_ok(lean_box(0));
-}
-
-LEAN_EXPORT lean_obj_res lean_net_reset_shutdown_flag(lean_obj_arg world) {
-    (void)world;
-    g_shutdown_requested = 0;
     return lean_io_result_mk_ok(lean_box(0));
 }
