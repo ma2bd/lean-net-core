@@ -5,17 +5,15 @@ import NetCore.FFI
 /-!
 # Native HTTP/2 gRPC + HTTP/1.1 + TLS 1.3 / mTLS Client (`NetCore/Client.lean`)
 
-Reusable non-blocking/synchronous `nghttp2` + OpenSSL 3 TLS 1.3 / mTLS client backed by
-`c/net_client.c`, designed for:
-- `linera-rt` proxy-to-shard gRPC & `EtcdConfigStore` HTTPS/HTTP requests
-- `lean-etcd` leader forwarding, cluster clients, and benchmarks.
+Reusable `nghttp2` + OpenSSL 3 TLS 1.3 / mTLS client backed by `c/net_client.c`,
+designed for distributed-systems daemons, RPC proxies, control-plane clients, and benchmarks.
 
 Supports:
 - HTTP/2 gRPC over `h2c` (plaintext prior-knowledge), TLS 1.3 / mTLS (`ALPN h2`), and `unix://`.
 - Unary gRPC calls (`GrpcClient.unary`), server-streaming, and full bidi-streaming
   (`GrpcClient.openStream` / `send` / `halfClose` / `recv` / `cancel`).
-- Native HTTP/1.1 + TLS 1.3 / mTLS requests (`HttpClient.request`, `get`, `post`, `postJson`),
-  supporting both `Content-Length` and `Transfer-Encoding: chunked` responses.
+- Native HTTP/1.1 + TLS 1.3 / mTLS requests via both one-shot `HttpClient` and persistent
+  keep-alive `HttpSession`, supporting `Content-Length` and `Transfer-Encoding: chunked` responses.
 -/
 
 namespace NetCore

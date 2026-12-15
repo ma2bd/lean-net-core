@@ -6,9 +6,8 @@ Provides:
 - Bounds-safe big-endian and little-endian integer encoding/decoding on `ByteArray`.
 - Generic 4-byte BE length-prefixed framing (`encodeFrame` / `splitFrames`).
 - Sender-tagged 12-byte BE peer framing (`encodePeerFrame` / `splitPeerFrames`,
-  matching `c/net_peer.c` and `lean-etcd`).
-- Versioned 6-byte LE framing (`encodeVersionedFrame` / `splitVersionedFrames`,
-  matching `linera-rt`).
+  matching `c/net_peer.c`).
+- Versioned 6-byte LE framing (`encodeVersionedFrame` / `splitVersionedFrames`).
 - Pure HTTP/1.1 response formatting, header helpers, constant-time token comparison,
   and listen URL parsing (`http://`, `https://`, `unix://`, `unixs://`).
 -/
@@ -259,7 +258,7 @@ def splitPeerFrames (buf : ByteArray) (maxFrameBytes : Nat := defaultMaxPeerFram
 
 /-! ## Versioned 6-Byte LE Framing (`[len:4 LE][ver:2 LE][payload]`) -/
 
-/-- A decoded versioned wire frame (matching `linera-rt` `Tcp.lean` wire layout). -/
+/-- A decoded versioned wire frame (`[len:4 LE][ver:2 LE][payload]`). -/
 structure VersionedFrame where
   version : UInt16
   payload : ByteArray

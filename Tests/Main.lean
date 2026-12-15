@@ -1199,12 +1199,12 @@ private def test7PureFramingSanity : IO Unit := do
     | .error e => throw (IO.userError s!"chunked gRPC decode failed: {e}")
   check (rChunk.1 == #[p1, p2, p3] && rChunk.2.isEmpty) "1-byte gRPC chunk decode mismatch"
 
-  -- Versioned 6-byte LE framing (linera-rt wire format)
-  let some vf := encodeVersionedFrame 1 "linera-msg".toUTF8 | throw (IO.userError "vf")
+  -- Versioned 6-byte LE framing (`[len:4 LE][ver:2 LE][payload]`)
+  let some vf := encodeVersionedFrame 1 "versioned-msg".toUTF8 | throw (IO.userError "vf")
   let rVer ← match splitVersionedFrames vf with
     | .ok r => pure r
     | .error e => throw (IO.userError s!"versioned decode failed: {e}")
-  check (rVer.1 == #[{ version := 1, payload := "linera-msg".toUTF8 }] && rVer.2.isEmpty)
+  check (rVer.1 == #[{ version := 1, payload := "versioned-msg".toUTF8 }] && rVer.2.isEmpty)
     "versioned frame mismatch"
   check (constTimeEq "secret123" "secret123" && !constTimeEq "secret123" "secret124")
     "constTimeEq check failed"

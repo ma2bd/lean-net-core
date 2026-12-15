@@ -1,6 +1,6 @@
 # `lean-net-core` (`NetCore`)
 
-An audited, zero-`libLean` networking stack for high-performance Lean 4 daemons (designed for `lean-etcd` and `linera-rt`, with clean zero-dependency integration into `lean-io-uring`).
+An audited, zero-`libLean` networking library in Lean 4 for distributed protocols and high-performance daemons: HTTP/2 gRPC, HTTP/1.1 keep-alive, OpenSSL 3 TLS 1.3 / mTLS, a sans-I/O reactor seam, non-blocking pooled peer links, and formally verified stream framing.
 
 ## Architecture & Layer Discipline
 
@@ -10,8 +10,8 @@ An audited, zero-`libLean` networking stack for high-performance Lean 4 daemons 
 | **Formal Proofs (Proof-Only)** | `NetCoreSpec` (`NetCore/Spec/*.lean`) | Never imported by runtime `NetCore`. Zero `sorry`, zero Mathlib, strictly `{propext, Classical.choice, Quot.sound}`. Formalizes round-trips, multi-frame round-trips, arbitrary TCP chunk-split equivalence (down to 1-byte segmentation), and bounds/compression/version enforcement. |
 | **Audited C FFI (Layer 4)** | `NetCore.FFI`, `c/net_transport.c`, `c/net_peer.c`, `c/net_client.c` | Lean `External` handles with explicit closed guards and GC finalizers (double-close safe, zero UAF), `-std=gnu11 -Wall -Wextra -Werror`, `SIGPIPE` ignored + `MSG_NOSIGNAL`/`SO_NOSIGPIPE`, strict frame/header/connection/buffer bounds. |
 | **Server & Reactor** | `NetCore.SansIoServer`, `NetCore.UringAdapter`, `NetCore.PortableServer`, `NetCore.Server` | Single-port HTTP/2 gRPC (`nghttp2`, unary + server-streaming + bidi-streaming) + HTTP/1.1 fallback + OpenSSL 3 memory-BIO TLS 1.3 / mTLS (`ALPN h2`/`http/1.1`, peer X.509 CN & Bearer/Authorization token extraction) + `unix://`. Runs either on the portable `kqueue`/`epoll` reactor (with `watchFd` and async-signal-safe self-pipe `SIGINT`/`SIGTERM`) or sans-I/O (`external_io = 1`) plugged into `Uring.Daemon.LinuxReactor.SansIoTransport`. |
-| **Pooled Peer Transport** | `NetCore.PeerTransport` | Persistent outbound TCP + OpenSSL 3 TLS 1.3 / mTLS connection pool (`TCP_NODELAY`, coalesced `sendmsg`/`writev`, bounded frame sizes, automatic reconnect). Exposes `pollFd` (`kqueue`/`epoll` for `PortableServer.watchFd`) and optional Linux `wakeFd?` (`eventfd(2)` for `Uring.Daemon.LinuxReactor.openStrict (wakeFd? := ...)`). |
-| **Native Client** | `NetCore.Client` | Reusable `nghttp2` + OpenSSL 3 TLS 1.3 / mTLS client (`GrpcClient` unary & server/bidi streaming + `HttpClient` HTTP/1.1 over TCP, TLS/mTLS, and `unix://`). |
+| **Pooled Peer Transport** | `NetCore.PeerTransport` | Non-blocking persistent outbound TCP + OpenSSL 3 TLS 1.3 / mTLS connection pool (`TCP_NODELAY`, zero-copy coalesced `sendmsg`, bounded queues & frame sizes, automatic reconnect). Exposes `pollFd` (`kqueue`/`epoll` for `PortableServer.watchFd`) and optional Linux `wakeFd?` (`eventfd(2)` for `io_uring` `IORING_OP_READ` wakeups). |
+| **Native Client** | `NetCore.Client` | Reusable `nghttp2` + OpenSSL 3 TLS 1.3 / mTLS client (`GrpcClient` unary & server/bidi streaming, one-shot `HttpClient`, and persistent keep-alive `HttpSession` over TCP, TLS/mTLS, and `unix://`). |
 
 ## Plugging into `lean-io-uring`
 

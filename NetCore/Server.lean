@@ -4,8 +4,7 @@ import NetCore.UringAdapter
 /-!
 # Unified Server Facade (`NetCore/Server.lean`)
 
-Provides a single `Server` handle allowing daemons (`lean-etcd`, `linera-rt`) to
-switch seamlessly between:
+Provides a single `Server` handle allowing Lean 4 daemons to switch seamlessly between:
 - The portable cross-platform `kqueue`/`epoll` reactor (`Server.ofPortable`), and
 - An external Linux `io_uring` reactor (`Uring.Daemon.LinuxReactor.LinuxReactorDriver`)
   driving a `NetCore.SansIoServer` (`Server.ofExternal`).
