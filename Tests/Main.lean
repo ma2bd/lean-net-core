@@ -814,11 +814,19 @@ private def test8TlsHostnameMismatch (pki : TestPki) : IO Unit := do
   }
   try
     let _ ← ptStrict.sendPooled "127.0.0.1" ptWrong.boundPort 401 "should-fail".toUTF8
+    let mut hitBackoff := false
+    for _ in [:50] do
+      let _ ← ptStrict.poll
+      let r ← ptWrong.poll
+      check r.isNone "PeerTransport with verifyPeerHost=true must reject mismatched peer IP SAN"
+      -- As soon as SSL_connect rejects the mismatched cert, sendPooled immediately returns false (backoff)
+      if !(← ptStrict.sendPooled "127.0.0.1" ptWrong.boundPort 401 "should-backoff".toUTF8) then
+        hitBackoff := true
+        break
+      IO.sleep 2
+    check hitBackoff "ptStrict should reject mismatched cert and enter failure backoff"
     let r1 ← pollPeerPair ptStrict ptWrong 10
     check r1.isNone "PeerTransport with verifyPeerHost=true must reject mismatched peer IP SAN"
-    -- Verify ptStrict entered failure backoff (150ms) after rejecting the mismatched cert!
-    let retryDuringBackoff ← ptStrict.sendPooled "127.0.0.1" ptWrong.boundPort 401 "should-backoff".toUTF8
-    check (!retryDuringBackoff) "ptStrict should be in failure backoff after TLS host mismatch"
 
     let relaxedOk ← ptRelaxed.sendPooled "127.0.0.1" ptWrong.boundPort 402 "shared-ca-ok".toUTF8
     check relaxedOk "PeerTransport with verifyPeerHost=false should accept frame"
