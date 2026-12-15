@@ -128,10 +128,19 @@ private def generateTestPki (tag : String) : IO TestPki := do
 
 private def runTestServerLoop (srv : Server) (stopRef : IO.Ref Bool) : IO Unit := do
   let mut bidiCount : Nat := 0
+  let mut pending408 : Option UInt64 := none
   while !(← stopRef.get) do
     let ev ← srv.poll 20
     match ev with
-    | .timeout | .watchFdReady => pure ()
+    | .timeout =>
+      if let some cid := pending408 then
+        pending408 := none
+        srv.sendHttp1 cid {
+          status := 408, reason := "Request Timeout", contentType := "text/plain; charset=utf-8",
+          body := "idle-timeout".toUTF8,
+          keepAlive := true
+        }
+    | .watchFdReady => pure ()
     | .shutdown => break
     | .grpcStreamClosed _ => pure ()
     | .httpRequest cid method path token cn body =>
@@ -157,6 +166,15 @@ private def runTestServerLoop (srv : Server) (stopRef : IO.Ref Bool) : IO Unit :
           body := s!"cid={cid};cn={cn}{suffix}".toUTF8,
           keepAlive := true
         }
+      else if method == "GET" && path == "/keepalive-then-408" then
+        -- Respond 200 keep-alive now, then push an unsolicited 408 Request Timeout on the
+        -- next 20 ms idle tick while keeping the socket open so it arrives while client is idle!
+        srv.sendHttp1 cid {
+          status := 200, reason := "OK", contentType := "text/plain; charset=utf-8",
+          body := s!"cid={cid};cn={cn}".toUTF8,
+          keepAlive := true
+        }
+        pending408 := some cid
       else
         srv.sendHttp1 cid (HttpResponse.json 404 "{\"error\":\"not found\"}")
     | .grpcMessage sid mpath token cn payload =>
@@ -1034,9 +1052,22 @@ private def test11NonBlockingPeerAndHttpKeepAlive (pki : TestPki) : IO Unit := d
     tlsPeer.stop
     silentPeer.stop
 
+  -- Regression test (Bug #1): PeerTransport.start & PortableServer.start with host := "localhost"
+  let peerLocalA ← PeerTransport.start { host := "localhost", port := 0 }
+  let peerLocalB ← PeerTransport.start { host := "localhost", port := 0 }
+  try
+    let sentLocal ← peerLocalA.sendPooled "localhost" peerLocalB.boundPort 702 "localhost-peer".toUTF8
+    check sentLocal "localhost peer send failed"
+    let some fLocal ← pollPeerPair peerLocalA peerLocalB
+      | throw (IO.userError "localhost peer timed out")
+    check (fLocal.fromId == 702 && fLocal.payload == "localhost-peer".toUTF8) "localhost peer frame mismatch"
+  finally
+    peerLocalA.stop
+    peerLocalB.stop
+
   -- 11b. Plaintext persistent HTTP/1.1 keep-alive HttpSession: verify identical connId reuse,
-  -- clean handling of Connection: close, and transparent single reconnect after server restart!
-  let srv ← Server.startPortable { host := "127.0.0.1", port := 0 }
+  -- unsolicited 408 desync prevention, Connection: close handling, and server restart recovery!
+  let srv ← Server.startPortable { host := "localhost", port := 0 }
   let port := srv.boundPort
   let stopRef ← IO.mkRef false
   let srvTask ← IO.asTask (runTestServerLoop srv stopRef) .dedicated
@@ -1052,6 +1083,15 @@ private def test11NonBlockingPeerAndHttpKeepAlive (pki : TestPki) : IO Unit := d
       check (ri.bodyText == s!"{cid1};body=msg-{i}")
         s!"expected reused conn {cid1}, got {ri.bodyText}"
 
+    -- Regression test (Bug #2, plaintext): unsolicited 408 Request Timeout arriving on idle
+    -- keep-alive socket MUST mark the socket stale and trigger a clean reconnect (never desync!).
+    let rPre408 ← sess.get "/keepalive-then-408"
+    check (rPre408.status == 200 && rPre408.bodyText == cid1) "pre-408 plaintext req mismatch"
+    IO.sleep 60 -- wait for server idle tick to deliver unsolicited 408 into client socket buffer
+    let rPost408 ← sess.get "/keepalive"
+    check (rPost408.status == 200) s!"plaintext HttpSession desynced on unsolicited 408 (got {rPost408.status})"
+    check (rPost408.bodyText != cid1) "plaintext HttpSession must reconnect after unsolicited 408"
+
     -- Trigger server-initiated Connection: close via /health, then verify next /keepalive
     -- cleanly opens a new connection and reuses THAT one.
     let rClose ← sess.get "/health"
@@ -1059,7 +1099,7 @@ private def test11NonBlockingPeerAndHttpKeepAlive (pki : TestPki) : IO Unit := d
     let rNew1 ← sess.get "/keepalive"
     let rNew2 ← sess.get "/keepalive"
     check (rNew1.status == 200 && rNew2.status == 200) "post-close keepalive failed"
-    check (rNew1.bodyText != cid1) "expected new connection after server Connection: close"
+    check (rNew1.bodyText != rPost408.bodyText) "expected new connection after server Connection: close"
     check (rNew1.bodyText == rNew2.bodyText) s!"expected reuse of new conn: {rNew1.bodyText} vs {rNew2.bodyText}"
 
     -- Restart server on the exact same port while sess holds an idle keep-alive socket!
@@ -1113,6 +1153,17 @@ private def test11NonBlockingPeerAndHttpKeepAlive (pki : TestPki) : IO Unit := d
       check (tri.status == 200) s!"TLS keepalive req {i + 2} failed"
       check (tri.bodyText == s!"{tCid};body=tls-{i}")
         s!"TLS HttpSession did not reuse connection: expected {tCid}, got {tri.bodyText}"
+
+    -- Regression test (Bug #2, TLS 1.3 mTLS): unsolicited 408 arriving on idle TLS keep-alive
+    -- socket MUST NOT be buffered into rx_extra or returned to the next request!
+    let trPre408 ← tSess.get "/keepalive-then-408"
+    check (trPre408.status == 200 && trPre408.bodyText == tCid) "pre-408 TLS req mismatch"
+    IO.sleep 60 -- wait for server idle tick to deliver unsolicited encrypted 408 record
+    let trPost408 ← tSess.get "/keepalive"
+    check (trPost408.status == 200) s!"TLS HttpSession desynced on unsolicited 408 (got {trPost408.status})"
+    check (trPost408.bodyText != tCid) "TLS HttpSession must reconnect after unsolicited 408"
+    let trPost408b ← tSess.get "/keepalive"
+    check (trPost408b.bodyText == trPost408.bodyText) "reconnected TLS HttpSession should reuse new socket"
   finally
     tSess.close
     tStop.set true

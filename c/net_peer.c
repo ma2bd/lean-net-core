@@ -502,7 +502,15 @@ static void peer_teardown(NetPeer *net) {
 static int peer_resolve_addr(const char *norm_host, uint16_t port,
                              struct sockaddr_storage *ss, socklen_t *ss_len) {
     memset(ss, 0, sizeof(*ss));
-    /* Zero-syscall fast path for numeric IPv4 / IPv6 literals (standard Raft peers). */
+    /* Zero-syscall fast path for "localhost" and numeric IPv4 / IPv6 literals. */
+    if (strcmp(norm_host, "localhost") == 0) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)ss;
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        *ss_len = sizeof(*sin);
+        return 0;
+    }
     struct in_addr v4;
     if (inet_pton(AF_INET, norm_host, &v4) == 1) {
         struct sockaddr_in *sin = (struct sockaddr_in *)ss;
@@ -890,76 +898,61 @@ LEAN_EXPORT lean_obj_res lean_net_peer_start(b_lean_obj_arg host_obj,
 
     char norm_host[256];
     peer_strip_brackets(host, norm_host, sizeof(norm_host));
-    struct in6_addr v6addr;
-    int is_v6 = (norm_host[0] != '\0' && inet_pton(AF_INET6, norm_host, &v6addr) == 1);
+    struct sockaddr_storage bind_ss;
+    socklen_t bind_len = 0;
+    memset(&bind_ss, 0, sizeof(bind_ss));
+    int is_v6_any = 0;
 
-    int fd = -1;
-    uint16_t bound_port = port;
-    int one = 1;
-
-    if (is_v6) {
-        fd = socket(AF_INET6, SOCK_STREAM, 0);
-        if (fd < 0) {
-            int err = errno;
-            if (srv_ctx) SSL_CTX_free(srv_ctx);
-            if (cli_ctx) SSL_CTX_free(cli_ctx);
-            return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer socket")));
-        }
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (strcmp(norm_host, "::") == 0) {
-            int zero = 0;
-            (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
-        }
-        struct sockaddr_in6 addr6;
-        memset(&addr6, 0, sizeof(addr6));
-        addr6.sin6_family = AF_INET6;
-        addr6.sin6_port = htons(port);
-        addr6.sin6_addr = v6addr;
-        if (bind(fd, (struct sockaddr *)&addr6, sizeof(addr6)) < 0 || listen(fd, 128) < 0) {
-            int err = errno;
-            close(fd);
-            if (srv_ctx) SSL_CTX_free(srv_ctx);
-            if (cli_ctx) SSL_CTX_free(cli_ctx);
-            return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer bind/listen")));
-        }
-        struct sockaddr_in6 actual6;
-        socklen_t alen6 = sizeof(actual6);
-        if (getsockname(fd, (struct sockaddr *)&actual6, &alen6) == 0) {
-            bound_port = ntohs(actual6.sin6_port);
-        }
+    if (norm_host[0] == '\0' || strcmp(norm_host, "0.0.0.0") == 0) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&bind_ss;
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sin->sin_addr.s_addr = htonl(INADDR_ANY);
+        bind_len = sizeof(*sin);
+    } else if (strcmp(norm_host, "localhost") == 0) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&bind_ss;
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind_len = sizeof(*sin);
     } else {
-        fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
-            int err = errno;
-            if (srv_ctx) SSL_CTX_free(srv_ctx);
-            if (cli_ctx) SSL_CTX_free(cli_ctx);
-            return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer socket")));
-        }
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
-        if (norm_host[0] == '\0' || strcmp(norm_host, "0.0.0.0") == 0) {
-            addr.sin_addr.s_addr = INADDR_ANY;
-        } else if (inet_pton(AF_INET, norm_host, &addr.sin_addr) != 1) {
-            close(fd);
+        if (strcmp(norm_host, "::") == 0) is_v6_any = 1;
+        if (peer_resolve_addr(norm_host, port, &bind_ss, &bind_len) != 0) {
             if (srv_ctx) SSL_CTX_free(srv_ctx);
             if (cli_ctx) SSL_CTX_free(cli_ctx);
             return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("peer invalid bind host")));
         }
-        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 128) < 0) {
-            int err = errno;
-            close(fd);
-            if (srv_ctx) SSL_CTX_free(srv_ctx);
-            if (cli_ctx) SSL_CTX_free(cli_ctx);
-            return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer bind/listen")));
-        }
-        struct sockaddr_in actual;
-        socklen_t alen = sizeof(actual);
-        if (getsockname(fd, (struct sockaddr *)&actual, &alen) == 0) {
-            bound_port = ntohs(actual.sin_port);
+    }
+
+    int one = 1;
+    int fd = socket(bind_ss.ss_family, SOCK_STREAM, 0);
+    if (fd < 0) {
+        int err = errno;
+        if (srv_ctx) SSL_CTX_free(srv_ctx);
+        if (cli_ctx) SSL_CTX_free(cli_ctx);
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer socket")));
+    }
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind_ss.ss_family == AF_INET6 && is_v6_any) {
+        int zero = 0;
+        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+    }
+    if (bind(fd, (struct sockaddr *)&bind_ss, bind_len) < 0 || listen(fd, 128) < 0) {
+        int err = errno;
+        close(fd);
+        if (srv_ctx) SSL_CTX_free(srv_ctx);
+        if (cli_ctx) SSL_CTX_free(cli_ctx);
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_mk_string("peer bind/listen")));
+    }
+
+    uint16_t bound_port = port;
+    struct sockaddr_storage actual_ss;
+    socklen_t actual_len = sizeof(actual_ss);
+    if (getsockname(fd, (struct sockaddr *)&actual_ss, &actual_len) == 0) {
+        if (actual_ss.ss_family == AF_INET) {
+            bound_port = ntohs(((struct sockaddr_in *)&actual_ss)->sin_port);
+        } else if (actual_ss.ss_family == AF_INET6) {
+            bound_port = ntohs(((struct sockaddr_in6 *)&actual_ss)->sin6_port);
         }
     }
 

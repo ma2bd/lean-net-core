@@ -1776,10 +1776,13 @@ static NetHttpSession *unwrap_http1_session(b_lean_obj_arg obj) {
     return s;
 }
 
-/* Check whether an idle keep-alive socket is still healthy; drains TLS 1.3 NewSessionTicket
- * records if readable, returns 1 if stale/closed and must be reconnected. */
+/* Check whether an idle keep-alive socket is still healthy; silently drains TLS 1.3
+ * post-handshake control records (e.g. NewSessionTicket) if readable, and marks the
+ * socket stale (returns 1) on EOF, errors, or ANY unsolicited readable application bytes
+ * (e.g. server idle-timeout 408 Request Timeout) so the next request never desyncs. */
 static int http1_session_is_stale(NetHttpSession *s, uint64_t now_ms) {
     if (s->fd < 0) return 1;
+    if (cbuf_avail(&s->rx_extra) > 0) return 1;
     if (s->last_used_ms > 0 && now_ms > s->last_used_ms &&
         (now_ms - s->last_used_ms) > HTTP1_SESSION_IDLE_TIMEOUT_MS) {
         return 1;
@@ -1794,31 +1797,29 @@ static int http1_session_is_stale(NetHttpSession *s, uint64_t now_ms) {
     if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 1;
     if (pfd.revents & POLLIN) {
         if (!s->ssl) {
-            uint8_t b = 0;
-            ssize_t r = recv(s->fd, &b, 1, MSG_PEEK);
-            if (r <= 0) return 1;
-            return 0;
+            /* On an idle non-pipelined plaintext HTTP/1.1 socket, POLLIN means either
+             * peer FIN/EOF or unsolicited response bytes (e.g. 408); reconnect cleanly. */
+            return 1;
         }
-        /* For TLS, consume non-application records (e.g. TLS 1.3 NewSessionTicket) or detect close_notify. */
+        /* For TLS, consume non-application records (e.g. TLS 1.3 NewSessionTicket).
+         * Any decrypted application byte (sr > 0), close_notify, or EOF marks stale! */
         uint8_t tmp[4096];
         for (;;) {
             ssize_t rn = recv(s->fd, tmp, sizeof(tmp), 0);
             if (rn > 0) {
                 if (BIO_write(s->rbio, tmp, (int)rn) <= 0) return 1;
-                uint8_t plain[4096];
+                uint8_t plain[256];
                 for (;;) {
                     ERR_clear_error();
                     int sr = SSL_read(s->ssl, plain, (int)sizeof(plain));
                     if (sr > 0) {
-                        if (cbuf_append(&s->rx_extra, plain, (size_t)sr, s->max_resp_bytes) != 0) {
-                            return 1;
-                        }
-                    } else {
-                        int err = SSL_get_error(s->ssl, sr);
-                        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) break;
-                        ERR_clear_error();
+                        /* Unsolicited decrypted application data (e.g. 408) -> stale! */
                         return 1;
                     }
+                    int err = SSL_get_error(s->ssl, sr);
+                    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) break;
+                    ERR_clear_error();
+                    return 1;
                 }
             } else if (rn == 0) {
                 return 1;

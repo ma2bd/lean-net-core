@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -1654,69 +1655,94 @@ LEAN_EXPORT lean_obj_res lean_net_transport_start(b_lean_obj_arg host_obj,
     } else {
         char norm_host[256];
         strip_ipv6_brackets(host, norm_host, sizeof(norm_host));
-        struct in6_addr v6addr;
-        int is_v6 = (norm_host[0] != '\0' && inet_pton(AF_INET6, norm_host, &v6addr) == 1);
-        int one = 1;
+        struct sockaddr_storage bind_ss;
+        socklen_t bind_len = 0;
+        memset(&bind_ss, 0, sizeof(bind_ss));
+        int is_v6_any = 0;
 
-        if (is_v6) {
-            fd = socket(AF_INET6, SOCK_STREAM, 0);
-            if (fd < 0) goto fail_errno;
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            if (strcmp(norm_host, "::") == 0) {
-                int zero = 0;
-                setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+        if (norm_host[0] == '\0' || strcmp(norm_host, "0.0.0.0") == 0) {
+            struct sockaddr_in *sin = (struct sockaddr_in *)&bind_ss;
+            sin->sin_family = AF_INET;
+            sin->sin_port = htons(port);
+            sin->sin_addr.s_addr = htonl(INADDR_ANY);
+            bind_len = sizeof(*sin);
+        } else if (strcmp(norm_host, "localhost") == 0) {
+            struct sockaddr_in *sin = (struct sockaddr_in *)&bind_ss;
+            sin->sin_family = AF_INET;
+            sin->sin_port = htons(port);
+            sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            bind_len = sizeof(*sin);
+        } else {
+            struct in_addr v4;
+            struct in6_addr v6;
+            if (inet_pton(AF_INET, norm_host, &v4) == 1) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)&bind_ss;
+                sin->sin_family = AF_INET;
+                sin->sin_port = htons(port);
+                sin->sin_addr = v4;
+                bind_len = sizeof(*sin);
+            } else if (inet_pton(AF_INET6, norm_host, &v6) == 1) {
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&bind_ss;
+                sin6->sin6_family = AF_INET6;
+                sin6->sin6_port = htons(port);
+                sin6->sin6_addr = v6;
+                bind_len = sizeof(*sin6);
+                if (strcmp(norm_host, "::") == 0) is_v6_any = 1;
+            } else {
+                char port_str[16];
+                snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+                struct addrinfo hints;
+                memset(&hints, 0, sizeof(hints));
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                struct addrinfo *res = NULL;
+                int resolved = 0;
+                if (getaddrinfo(norm_host, port_str, &hints, &res) == 0 && res) {
+                    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+                        if ((size_t)ai->ai_addrlen <= sizeof(bind_ss)) {
+                            memcpy(&bind_ss, ai->ai_addr, ai->ai_addrlen);
+                            bind_len = (socklen_t)ai->ai_addrlen;
+                            resolved = 1;
+                            break;
+                        }
+                    }
+                    freeaddrinfo(res);
+                }
+                if (!resolved) {
+                    server_teardown(srv);
+                    free(srv);
+                    return lean_io_result_mk_error(
+                        lean_mk_io_user_error(lean_mk_string("invalid bind host (expected IPv4, IPv6, or resolvable hostname)")));
+                }
             }
-            struct sockaddr_in6 addr6;
-            memset(&addr6, 0, sizeof(addr6));
-            addr6.sin6_family = AF_INET6;
-            addr6.sin6_port = htons(port);
-            addr6.sin6_addr = v6addr;
-            if (bind(fd, (struct sockaddr *)&addr6, sizeof(addr6)) < 0) {
-                int err = errno;
-                close(fd);
-                errno = err;
-                goto fail_errno;
-            }
-            struct sockaddr_in6 bound6;
-            socklen_t blen = sizeof(bound6);
-            if (getsockname(fd, (struct sockaddr *)&bound6, &blen) == 0) {
-                srv->bound_port = ntohs(bound6.sin6_port);
+        }
+
+        int one = 1;
+        fd = socket(bind_ss.ss_family, SOCK_STREAM, 0);
+        if (fd < 0) goto fail_errno;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind_ss.ss_family == AF_INET6 && is_v6_any) {
+            int zero = 0;
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+        }
+        if (bind(fd, (struct sockaddr *)&bind_ss, bind_len) < 0) {
+            int err = errno;
+            close(fd);
+            errno = err;
+            goto fail_errno;
+        }
+        struct sockaddr_storage bound_ss;
+        socklen_t blen = sizeof(bound_ss);
+        if (getsockname(fd, (struct sockaddr *)&bound_ss, &blen) == 0) {
+            if (bound_ss.ss_family == AF_INET) {
+                srv->bound_port = ntohs(((struct sockaddr_in *)&bound_ss)->sin_port);
+            } else if (bound_ss.ss_family == AF_INET6) {
+                srv->bound_port = ntohs(((struct sockaddr_in6 *)&bound_ss)->sin6_port);
             } else {
                 srv->bound_port = port;
             }
         } else {
-            fd = socket(AF_INET, SOCK_STREAM, 0);
-            if (fd < 0) goto fail_errno;
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            struct sockaddr_in addr;
-            memset(&addr, 0, sizeof(addr));
-            addr.sin_family = AF_INET;
-            addr.sin_port = htons(port);
-            if (norm_host[0] == '\0' || strcmp(norm_host, "0.0.0.0") == 0) {
-                addr.sin_addr.s_addr = htonl(INADDR_ANY);
-            } else {
-                const char *ip = (strcmp(norm_host, "localhost") == 0) ? "127.0.0.1" : norm_host;
-                if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
-                    close(fd);
-                    server_teardown(srv);
-                    free(srv);
-                    return lean_io_result_mk_error(
-                        lean_mk_io_user_error(lean_mk_string("invalid bind host (expected IPv4, IPv6, or localhost)")));
-                }
-            }
-            if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-                int err = errno;
-                close(fd);
-                errno = err;
-                goto fail_errno;
-            }
-            struct sockaddr_in bound;
-            socklen_t blen = sizeof(bound);
-            if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) {
-                srv->bound_port = ntohs(bound.sin_port);
-            } else {
-                srv->bound_port = port;
-            }
+            srv->bound_port = port;
         }
     }
 
